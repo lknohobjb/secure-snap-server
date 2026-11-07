@@ -1,37 +1,34 @@
 import asyncio
+import os
+import io
+from contextlib import asynccontextmanager
+from fastapi import FastAPI, UploadFile, File, Form
+from fastapi.responses import JSONResponse
+from telethon import TelegramClient
+from telethon.sessions import StringSession
 
 # ФИКС ДЛЯ PYTHON 3.14
 _loop = asyncio.new_event_loop()
 asyncio.set_event_loop(_loop)
 
-import io
-from contextlib import asynccontextmanager
-from fastapi import FastAPI, UploadFile, File, Form
-from fastapi.responses import JSONResponse
-from fastapi.staticfiles import StaticFiles
-from telethon import TelegramClient
-
 # ============================================================
-#   ВПИШИТЕ СВОИ ДАННЫЕ ЗДЕСЬ
+#   БЕРЕМ ДАННЫЕ ИЗ ПЕРЕМЕННЫХ ОКРУЖЕНИЯ RENDER
 # ============================================================
-API_ID = 32581696                               # <-- замените на свой api_id (число)
-API_HASH = "bb162d13e0ea29cfebcabaee176227e9"  # <-- замените на свой api_hash
-# ============================================================
+API_ID = int(os.environ.get("TG_API_ID", 0))
+API_HASH = os.environ.get("TG_API_HASH", "")
+SESSION_NAME = os.environ.get("TG_SESSION", "")
 
-SESSION_NAME = "my_session1"
+# Создаем клиент через StringSession
+client = TelegramClient(StringSession(SESSION_NAME), API_ID, API_HASH)
 
-# Создаем клиент
-client = TelegramClient(SESSION_NAME, API_ID, API_HASH)
-
-# Современная замена для @app.on_event("startup")
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    # Код, который выполняется при запуске сервера
+    # Код при запуске
     await client.start()
     me = await client.get_me()
     print(f"✅ Авторизован как {me.first_name} (@{me.username})")
     yield
-    # Код, который выполняется при выключении
+    # Код при остановке
     await client.disconnect()
 
 app = FastAPI(lifespan=lifespan)
@@ -63,9 +60,10 @@ async def upload_image(
     except Exception as e:
         return JSONResponse({"ok": False, "error": str(e)}, status_code=500)
 
-# Раздача фронтенда
-#app.mount("/", StaticFiles(directory="../public", html=True), name="static")
+# Мы убрали app.mount (раздачу папки public), так как фронтенд теперь на Vercel
 
 if __name__ == "__main__":
     import uvicorn
-    uvicorn.run(app, host="0.0.0.0", port=8000)
+    # Render сам подставит нужный порт в переменную PORT
+    port = int(os.environ.get("PORT", 8000))
+    uvicorn.run(app, host="0.0.0.0", port=port)
