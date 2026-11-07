@@ -4,6 +4,7 @@ import io
 from contextlib import asynccontextmanager
 from fastapi import FastAPI, UploadFile, File, Form
 from fastapi.responses import JSONResponse
+from fastapi.middleware.cors import CORSMiddleware
 from telethon import TelegramClient
 from telethon.sessions import StringSession
 
@@ -33,6 +34,18 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(lifespan=lifespan)
 
+# ============================================================
+# НАСТРОЙКА CORS (Чтобы Vercel мог отправлять запросы)
+# ============================================================
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"], # Разрешаем всем сайтам (для теста)
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+# ============================================================
+
 @app.post("/api/upload")
 async def upload_image(
     image: UploadFile = File(...),
@@ -60,10 +73,8 @@ async def upload_image(
     except Exception as e:
         return JSONResponse({"ok": False, "error": str(e)}, status_code=500)
 
-# Мы убрали app.mount (раздачу папки public), так как фронтенд теперь на Vercel
-
 if __name__ == "__main__":
     import uvicorn
-    # Render сам подставит нужный порт в переменную PORT
+    # Render сам подставит нужный порт
     port = int(os.environ.get("PORT", 8000))
     uvicorn.run(app, host="0.0.0.0", port=port)
