@@ -64,7 +64,7 @@ async def upload_image(
         return JSONResponse({"ok": False, "error": str(e)}, status_code=500)
 
 # Раздача фронтенда
-app.mount("/", StaticFiles(directory="../public", html=True), name="static")
+#app.mount("/", StaticFiles(directory="../public", html=True), name="static")
 
 if __name__ == "__main__":
     import uvicorn
