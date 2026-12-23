@@ -58,8 +58,9 @@ async def upload_image(
         file_obj.name = "screenshot.png"
 
         parts = []
+        # 2. Точные координаты
         if coords:
-            parts.append(f"📍 {coords}")
+            parts.append(coords)
         if note:
             parts.append(f"📝 {note}")
         caption = "\n".join(parts) if parts else "Скриншот"
