@@ -1,6 +1,5 @@
 import asyncio
 
-# ФИКС ДЛЯ PYTHON 3.14
 _loop = asyncio.new_event_loop()
 asyncio.set_event_loop(_loop)
 
@@ -12,12 +11,10 @@ from pathlib import Path
 from fastapi import FastAPI, UploadFile, File, Form
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
+from fastapi.middleware.cors import CORSMiddleware
 from telethon import TelegramClient
 from telethon.sessions import StringSession
 
-# ============================================================
-#   ДАННЫЕ БЕРУТСЯ ИЗ ПЕРЕМЕННЫХ ОКРУЖЕНИЯ RENDER
-# ============================================================
 API_ID = int(os.environ["TG_API_ID"])
 API_HASH = os.environ["TG_API_HASH"]
 SESSION_STR = os.environ["TG_SESSION"]
@@ -37,6 +34,19 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(lifespan=lifespan)
+
+# РАЗРЕШАЕМ ЗАПРОСЫ С VERCEL
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=[
+        "https://secure-snap-moch.vercel.app",
+        "https://*.vercel.app",
+        "*",
+    ],
+    allow_credentials=False,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
 
 
 @app.post("/api/upload")
@@ -62,16 +72,9 @@ async def upload_image(
         return JSONResponse({"ok": False, "error": str(e)}, status_code=500)
 
 
-# ------------------------------------------------------------
-# Раздача фронтенда
-# ------------------------------------------------------------
+# Раздача статики (если когда-нибудь положишь public в репо)
 BASE_DIR = Path(__file__).resolve().parent
-
-candidates = [
-    BASE_DIR.parent / "public",   # /opt/render/project/public
-    BASE_DIR / "public",          # /opt/render/project/src/public
-]
-
+candidates = [BASE_DIR.parent / "public", BASE_DIR / "public"]
 PUBLIC_DIR = None
 for c in candidates:
     print(f"🔍 Проверяю: {c} -> {'найдено' if c.exists() else 'нет'}")
@@ -88,6 +91,5 @@ else:
 
 if __name__ == "__main__":
     import uvicorn
-
     port = int(os.environ.get("PORT", 8000))
     uvicorn.run(app, host="0.0.0.0", port=port)
