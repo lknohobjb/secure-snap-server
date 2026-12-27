@@ -7,6 +7,8 @@ asyncio.set_event_loop(_loop)
 import io
 import json
 from contextlib import asynccontextmanager
+from pathlib import Path
+
 from fastapi import FastAPI, UploadFile, File, Form
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
@@ -27,12 +29,10 @@ client = TelegramClient(SESSION_NAME, API_ID, API_HASH)
 # Современная замена для @app.on_event("startup")
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    # Код, который выполняется при запуске сервера
     await client.start()
     me = await client.get_me()
     print(f"✅ Авторизован как {me.first_name} (@{me.username})")
     yield
-    # Код, который выполняется при выключении
     await client.disconnect()
 
 app = FastAPI(lifespan=lifespan)
@@ -82,8 +82,14 @@ async def upload_image(
     except Exception as e:
         return JSONResponse({"ok": False, "error": str(e)}, status_code=500)
 
-# Раздача фронтенда
-app.mount("/", StaticFiles(directory="../public", html=True), name="static")
+# Раздача фронтенда — путь считается от файла, а не от рабочей директории
+BASE_DIR = Path(__file__).resolve().parent
+PUBLIC_DIR = BASE_DIR.parent / "public"
+
+if not PUBLIC_DIR.exists():
+    raise RuntimeError(f"Static dir missing: {PUBLIC_DIR}")
+
+app.mount("/", StaticFiles(directory=PUBLIC_DIR, html=True), name="static")
 
 if __name__ == "__main__":
     import uvicorn
