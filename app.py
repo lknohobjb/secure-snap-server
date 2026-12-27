@@ -5,7 +5,6 @@ _loop = asyncio.new_event_loop()
 asyncio.set_event_loop(_loop)
 
 import io
-import json
 import os
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -23,13 +22,11 @@ API_ID = int(os.environ["TG_API_ID"])
 API_HASH = os.environ["TG_API_HASH"]
 SESSION_STR = os.environ["TG_SESSION"]
 
-# StringSession — не зависит от файловой системы
 client = TelegramClient(StringSession(SESSION_STR), API_ID, API_HASH)
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    # ВАЖНО: connect(), а не start() — start() спрашивает телефон в консоли
     await client.connect()
     if not await client.is_user_authorized():
         raise RuntimeError("Сессия Telethon не авторизована — обнови TG_SESSION")
@@ -54,25 +51,8 @@ async def upload_image(
         file_obj = io.BytesIO(contents)
         file_obj.name = "screenshot.png"
 
-        try:
-            point_list = json.loads(points) if points else []
-        except Exception:
-            point_list = []
-
-        parts = []
-
-        if point_list:
-            parts.append("📌 Метки на фото:")
-            for i, p in enumerate(point_list, 1):
-                parts.append(f"   {i}. {p}")
-
-        if coords:
-            parts.append(coords)
-
-        if street:
-            parts.append(f"🏠 {street}")
-
-        caption = "\n".join(parts) if parts else "Скриншот"
+        # ТОЛЬКО КООРДИНАТЫ
+        caption = coords.strip() if coords else ""
 
         await client.send_file("me", file_obj, caption=caption)
 
@@ -83,8 +63,7 @@ async def upload_image(
 
 
 # ------------------------------------------------------------
-# Раздача фронтенда: ищем public в нескольких местах.
-# Если папки нет — не падаем, просто пишем в лог.
+# Раздача фронтенда
 # ------------------------------------------------------------
 BASE_DIR = Path(__file__).resolve().parent
 
@@ -109,4 +88,6 @@ else:
 
 if __name__ == "__main__":
     import uvicorn
-    uvicorn.run(app, host="0.0.0.0", port=8000)
+
+    port = int(os.environ.get("PORT", 8000))
+    uvicorn.run(app, host="0.0.0.0", port=port)
