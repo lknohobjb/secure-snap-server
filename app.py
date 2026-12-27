@@ -82,14 +82,32 @@ async def upload_image(
     except Exception as e:
         return JSONResponse({"ok": False, "error": str(e)}, status_code=500)
 
-# Раздача фронтенда — путь считается от файла, а не от рабочей директории
+# ------------------------------------------------------------
+# Раздача фронтенда: путь считается от файла, а не от рабочей директории.
+# Если папки нет — не падаем, а пишем в лог и продолжаем работать.
+# ------------------------------------------------------------
 BASE_DIR = Path(__file__).resolve().parent
-PUBLIC_DIR = BASE_DIR.parent / "public"
 
-if not PUBLIC_DIR.exists():
-    raise RuntimeError(f"Static dir missing: {PUBLIC_DIR}")
+# Пробуем несколько возможных мест, где может лежать public
+candidates = [
+    BASE_DIR.parent / "public",   # /opt/render/project/public
+    BASE_DIR / "public",          # /opt/render/project/src/public
+    BASE_DIR.parent / "src" / "public",
+]
 
-app.mount("/", StaticFiles(directory=PUBLIC_DIR, html=True), name="static")
+PUBLIC_DIR = None
+for c in candidates:
+    print(f"🔍 Проверяю: {c} -> {'найдено' if c.exists() else 'нет'}")
+    if c.exists():
+        PUBLIC_DIR = c
+        break
+
+if PUBLIC_DIR:
+    print(f"✅ Статика найдена: {PUBLIC_DIR}")
+    app.mount("/", StaticFiles(directory=PUBLIC_DIR, html=True), name="static")
+else:
+    print("⚠️ Папка public не найдена ни в одном из мест. Статика не смонтирована.")
+
 
 if __name__ == "__main__":
     import uvicorn
