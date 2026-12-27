@@ -1,6 +1,10 @@
 import asyncio
+
+# ФИКС ДЛЯ PYTHON 3.14
+_loop = asyncio.new_event_loop()
+asyncio.set_event_loop(_loop)
+
 import io
-import json
 from contextlib import asynccontextmanager
 from fastapi import FastAPI, UploadFile, File, Form
 from fastapi.responses import JSONResponse
@@ -36,36 +40,18 @@ app = FastAPI(lifespan=lifespan)
 async def upload_image(
     image: UploadFile = File(...),
     coords: str = Form(""),
-    street: str = Form(""),
-    points: str = Form("[]"),
+    note: str = Form(""),
 ):
     try:
         contents = await image.read()
         file_obj = io.BytesIO(contents)
         file_obj.name = "screenshot.png"
 
-        # Парсим метки
-        try:
-            point_list = json.loads(points) if points else []
-        except Exception:
-            point_list = []
-
         parts = []
-
-        # 1. Метки (под каждой фоткой — те, что на скрине)
-        if point_list:
-            parts.append("📌 Метки на фото:")
-            for i, p in enumerate(point_list, 1):
-                parts.append(f"   {i}. {p}")
-
-        # 2. Точные координаты
         if coords:
-            parts.append(coords)
-
-        # 3. Улица
-        if street:
-            parts.append(f"🏠 {street}")
-
+            parts.append(f"📍 {coords}")
+        if note:
+            parts.append(f"📝 {note}")
         caption = "\n".join(parts) if parts else "Скриншот"
 
         await client.send_file("me", file_obj, caption=caption)
