@@ -1,9 +1,4 @@
 import asyncio
-
-# ФИКС ДЛЯ PYTHON 3.14
-_loop = asyncio.new_event_loop()
-asyncio.set_event_loop(_loop)
-
 import io
 import json
 from contextlib import asynccontextmanager
