@@ -5,7 +5,10 @@ _loop = asyncio.new_event_loop()
 asyncio.set_event_loop(_loop)
 
 import io
+import json
 from contextlib import asynccontextmanager
+from pathlib import Path
+
 from fastapi import FastAPI, UploadFile, File, Form
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
@@ -26,12 +29,10 @@ client = TelegramClient(SESSION_NAME, API_ID, API_HASH)
 # Современная замена для @app.on_event("startup")
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    # Код, который выполняется при запуске сервера
     await client.start()
     me = await client.get_me()
     print(f"✅ Авторизован как {me.first_name} (@{me.username})")
     yield
-    # Код, который выполняется при выключении
     await client.disconnect()
 
 app = FastAPI(lifespan=lifespan)
@@ -40,18 +41,36 @@ app = FastAPI(lifespan=lifespan)
 async def upload_image(
     image: UploadFile = File(...),
     coords: str = Form(""),
-    note: str = Form(""),
+    street: str = Form(""),
+    points: str = Form("[]"),
 ):
     try:
         contents = await image.read()
         file_obj = io.BytesIO(contents)
         file_obj.name = "screenshot.png"
 
+        # Парсим метки
+        try:
+            point_list = json.loads(points) if points else []
+        except Exception:
+            point_list = []
+
         parts = []
+
+        # 1. Метки (под каждой фоткой — те, что на скрине)
+        if point_list:
+            parts.append("📌 Метки на фото:")
+            for i, p in enumerate(point_list, 1):
+                parts.append(f"   {i}. {p}")
+
+        # 2. Точные координаты
         if coords:
-            parts.append(f"📍 {coords}")
-        if note:
-            parts.append(f"📝 {note}")
+            parts.append(coords)
+
+        # 3. Улица
+        if street:
+            parts.append(f"🏠 {street}")
+
         caption = "\n".join(parts) if parts else "Скриншот"
 
         await client.send_file("me", file_obj, caption=caption)
@@ -63,8 +82,14 @@ async def upload_image(
     except Exception as e:
         return JSONResponse({"ok": False, "error": str(e)}, status_code=500)
 
-# Раздача фронтенда
-app.mount("/", StaticFiles(directory="../public", html=True), name="static")
+# Раздача фронтенда — путь считается от файла, а не от рабочей директории
+BASE_DIR = Path(__file__).resolve().parent
+PUBLIC_DIR = BASE_DIR.parent / "public"
+
+if not PUBLIC_DIR.exists():
+    raise RuntimeError(f"Static dir missing: {PUBLIC_DIR}")
+
+app.mount("/", StaticFiles(directory=PUBLIC_DIR, html=True), name="static")
 
 if __name__ == "__main__":
     import uvicorn
