@@ -22,7 +22,7 @@ from telethon.sessions import StringSession
 API_ID = int(os.environ["TG_API_ID"])
 API_HASH = os.environ["TG_API_HASH"]
 SESSION_STR = os.environ["TG_SESSION"]
-API_TOKEN = os.environ["sk_live_xxxxxxxxxxxxxxxxxxxx"]  # <-- добавь в Render Environment
+API_TOKEN = os.environ.get("API_TOKEN")
 
 client = TelegramClient(StringSession(SESSION_STR), API_ID, API_HASH)
 
