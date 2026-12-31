@@ -15,13 +15,14 @@ from fastapi.middleware.cors import CORSMiddleware
 from telethon import TelegramClient
 from telethon.sessions import StringSession
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
-from cryptography.exceptions import InvalidSignature
 
 API_ID = int(os.environ["TG_API_ID"])
 API_HASH = os.environ["TG_API_HASH"]
 SESSION_STR = os.environ["TG_SESSION"]
 API_TOKEN = os.environ.get("API_TOKEN", "")
 CURATOR_BOOTSTRAP_SECRET = os.environ.get("CURATOR_BOOTSTRAP_SECRET", "")
+USER_PIN = os.environ.get("USER_PIN", "1234")
+CURATOR_PIN = os.environ.get("CURATOR_PIN", "2003")
 DATABASE_URL = os.environ["DATABASE_URL"]
 SESSION_TTL = int(os.environ.get("SESSION_TTL", "86400"))
 ONE_TIME_TTL = int(os.environ.get("ONE_TIME_TTL", "600"))
@@ -144,42 +145,30 @@ async def _sec_mw(request: Request, call_next):
     return resp
 
 
-async def _get_session(request: Request) -> dict | None:
-    token = request.cookies.get("ss_session")
-    if not token:
-        return None
-    th = _sha256_hex(token.encode())
+# ===== Калькулятор: коды проверяются ТОЛЬКО на сервере =====
+@app.post("/api/calc/enter")
+async def calc_enter(pin: str = Form(...), request: Request = None):
+    iph = _ip_hash(request) if request else "unknown"
     async with db_pool.acquire() as con:
-        row = await con.fetchrow("""
-          SELECT s.user_id, s.expires_at, u.role, u.pub_ed, u.pub_x, u.key_version, u.revoked_at
-          FROM sessions s JOIN users u ON u.id = s.user_id
-          WHERE s.token_hash=$1
-        """, th)
-    if not row:
-        return None
-    if row["expires_at"] < _now():
-        return None
-    if row["revoked_at"] is not None:
-        return None
+        fails = await con.fetchval("""
+          SELECT COUNT(*) FROM login_attempts
+          WHERE user_id='__calc__' AND ip_hash=$1 AND ts > now() - interval '5 minutes'
+        """, iph)
+        if fails and fails >= 10:
+            raise HTTPException(429, "Too many attempts")
+    if USER_PIN and pin == USER_PIN:
+        return {"ok": True, "role": "user"}
+    if CURATOR_PIN and pin == CURATOR_PIN:
+        return {"ok": True, "role": "curator"}
     async with db_pool.acquire() as con:
-        await con.execute("UPDATE users SET last_seen=now() WHERE id=$1", row["user_id"])
-    return dict(row)
+        await con.execute("INSERT INTO login_attempts(user_id, ip_hash) VALUES('__calc__',$1)", iph)
+    raise HTTPException(403, "Forbidden")
 
 
-async def _require_role(request: Request, role: str) -> dict:
-    s = await _get_session(request)
-    if not s:
-        raise HTTPException(401, "Not authenticated")
-    if s["role"] != role:
-        raise HTTPException(403, "Forbidden")
-    return s
-
-
+# ===== Пользователь / куратор: регистрация, сессии =====
 @app.post("/api/bootstrap/curator")
 async def bootstrap_curator(
-    pub_ed: str = Form(...),
-    pub_x: str = Form(...),
-    device_label: str = Form(""),
+    pub_ed: str = Form(...), pub_x: str = Form(...), device_label: str = Form(""),
     x_bootstrap_secret: str = Header(None),
 ):
     if not CURATOR_BOOTSTRAP_SECRET or x_bootstrap_secret != CURATOR_BOOTSTRAP_SECRET:
@@ -192,16 +181,10 @@ async def bootstrap_curator(
             raise HTTPException(409, "Curator already bootstrapped")
         curator_id = _sha256_hex(base64.b64decode(pub_ed))
         try:
-            await con.execute("""
-              INSERT INTO users(id, role, pub_ed, pub_x, key_version)
-              VALUES($1,'curator',$2,$3,1)
-            """, curator_id, pub_ed, pub_x)
+            await con.execute("INSERT INTO users(id, role, pub_ed, pub_x, key_version) VALUES($1,'curator',$2,$3,1)", curator_id, pub_ed, pub_x)
         except asyncpg.UniqueViolationError:
             raise HTTPException(409, "Curator already exists")
-        await con.execute("""
-          INSERT INTO bootstrap_meta(key,value) VALUES('curator_bootstrapped','true')
-          ON CONFLICT (key) DO UPDATE SET value='true'
-        """)
+        await con.execute("INSERT INTO bootstrap_meta(key,value) VALUES('curator_bootstrapped','true') ON CONFLICT (key) DO UPDATE SET value='true'")
     return {"ok": True, "user_id": curator_id, "role": "curator"}
 
 
@@ -212,12 +195,9 @@ async def register_user(pub_ed: str = Form(...), pub_x: str = Form(...)):
     user_id = _sha256_hex(base64.b64decode(pub_ed))
     async with db_pool.acquire() as con:
         try:
-            await con.execute("""
-              INSERT INTO users(id, role, pub_ed, pub_x, key_version)
-              VALUES($1,'user',$2,$3,1)
-            """, user_id, pub_ed, pub_x)
+            await con.execute("INSERT INTO users(id, role, pub_ed, pub_x, key_version) VALUES($1,'user',$2,$3,1)", user_id, pub_ed, pub_x)
         except asyncpg.UniqueViolationError:
-            raise HTTPException(409, "User already exists")
+            pass  # повторная регистрация с тем же pub_ed — ок
     return {"ok": True, "user_id": user_id, "role": "user"}
 
 
@@ -225,12 +205,9 @@ async def register_user(pub_ed: str = Form(...), pub_x: str = Form(...)):
 async def auth_nonce(request: Request):
     iph = _ip_hash(request)
     async with db_pool.acquire() as con:
-        cnt = await con.fetchval("""
-          SELECT COUNT(*) FROM login_attempts WHERE ip_hash=$1 AND ts > now() - interval '1 minute'
-        """, iph)
+        cnt = await con.fetchval("SELECT COUNT(*) FROM login_attempts WHERE ip_hash=$1 AND ts > now() - interval '1 minute'", iph)
         if cnt and cnt > 30:
             raise HTTPException(429, "Too many requests")
-        await con.execute("INSERT INTO login_attempts(user_id, ip_hash) VALUES('-', $1)", iph)
         nonce_id = secrets.token_urlsafe(12)
         nonce = base64.b64encode(secrets.token_bytes(32)).decode()
         exp = _now() + timedelta(seconds=60)
@@ -239,15 +216,10 @@ async def auth_nonce(request: Request):
 
 
 @app.post("/api/auth/login")
-async def auth_login(
-    request: Request, response: Response,
-    nonce_id: str = Form(...), user_id: str = Form(...), signature: str = Form(...),
-):
+async def auth_login(request: Request, response: Response, nonce_id: str = Form(...), user_id: str = Form(...), signature: str = Form(...)):
     iph = _ip_hash(request)
     async with db_pool.acquire() as con:
-        fails = await con.fetchval("""
-          SELECT COUNT(*) FROM login_attempts WHERE user_id=$1 AND ip_hash=$2 AND ts > now() - interval '5 minutes'
-        """, user_id, iph)
+        fails = await con.fetchval("SELECT COUNT(*) FROM login_attempts WHERE user_id=$1 AND ip_hash=$2 AND ts > now() - interval '5 minutes'", user_id, iph)
         if fails and fails >= 5:
             raise HTTPException(429, "Too many attempts")
         nonce_row = await con.fetchrow("SELECT nonce, expires_at, used FROM nonces WHERE id=$1", nonce_id)
@@ -263,14 +235,8 @@ async def auth_login(
         token = secrets.token_urlsafe(32)
         token_hash = _sha256_hex(token.encode())
         exp = _now() + timedelta(seconds=SESSION_TTL)
-        await con.execute("""
-          INSERT INTO sessions(token_hash, user_id, expires_at, ip_hash)
-          VALUES($1,$2,$3,$4)
-        """, token_hash, user_id, exp, iph)
-    response.set_cookie(
-        key="ss_session", value=token, httponly=True, secure=True,
-        samesite="strict", max_age=SESSION_TTL, path="/"
-    )
+        await con.execute("INSERT INTO sessions(token_hash, user_id, expires_at, ip_hash) VALUES($1,$2,$3,$4)", token_hash, user_id, exp, iph)
+    response.set_cookie(key="ss_session", value=token, httponly=True, secure=True, samesite="strict", max_age=SESSION_TTL, path="/")
     return {"ok": True, "user_id": user_id, "role": user["role"]}
 
 
@@ -287,29 +253,47 @@ async def auth_logout(request: Request, response: Response):
 
 @app.post("/api/auth/revoke-all")
 async def revoke_all(request: Request):
-    s = await _get_session(request)
-    if not s:
+    token = request.cookies.get("ss_session")
+    if not token:
         raise HTTPException(401, "Not authenticated")
+    th = _sha256_hex(token.encode())
     async with db_pool.acquire() as con:
-        await con.execute("DELETE FROM sessions WHERE user_id=$1", s["user_id"])
+        row = await con.fetchrow("SELECT user_id FROM sessions WHERE token_hash=$1", th)
+        if not row:
+            raise HTTPException(401, "Not authenticated")
+        await con.execute("DELETE FROM sessions WHERE user_id=$1", row["user_id"])
     return {"ok": True}
 
 
 @app.get("/api/me")
 async def me(request: Request):
-    s = await _get_session(request)
-    if not s:
+    token = request.cookies.get("ss_session")
+    if not token:
         raise HTTPException(401, "Not authenticated")
-    return {
-        "ok": True, "user_id": s["user_id"], "role": s["role"],
-        "pub_ed": s["pub_ed"], "pub_x": s["pub_x"], "key_version": s["key_version"],
-    }
+    th = _sha256_hex(token.encode())
+    async with db_pool.acquire() as con:
+        row = await con.fetchrow("""
+          SELECT s.user_id, s.expires_at, u.role, u.pub_ed, u.pub_x, u.key_version, u.revoked_at
+          FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token_hash=$1
+        """, th)
+    if not row or row["expires_at"] < _now() or row["revoked_at"] is not None:
+        raise HTTPException(401, "Not authenticated")
+    return {"ok": True, "user_id": row["user_id"], "role": row["role"], "pub_ed": row["pub_ed"], "pub_x": row["pub_x"], "key_version": row["key_version"]}
 
 
 @app.get("/api/users")
 async def list_users(request: Request):
-    await _require_role(request, "curator")
+    token = request.cookies.get("ss_session")
+    if not token:
+        raise HTTPException(401, "Not authenticated")
+    th = _sha256_hex(token.encode())
     async with db_pool.acquire() as con:
+        s = await con.fetchrow("SELECT user_id FROM sessions WHERE token_hash=$1", th)
+        if not s:
+            raise HTTPException(401, "Not authenticated")
+        u = await con.fetchrow("SELECT role FROM users WHERE id=$1", s["user_id"])
+        if not u or u["role"] != "curator":
+            raise HTTPException(403, "Forbidden")
         rows = await con.fetch("""
           SELECT id, pub_ed, pub_x, key_version, created_at, last_seen, revoked_at
           FROM users WHERE role='user' ORDER BY created_at DESC LIMIT 500
@@ -317,21 +301,16 @@ async def list_users(request: Request):
     return {"ok": True, "users": [dict(r) for r in rows]}
 
 
+# ===== Существующий канал: фото → Telegram =====
 @app.post("/api/upload")
 async def upload_image(
     request: Request,
     image: UploadFile = File(...),
-    coords: str = Form(""),
-    street: str = Form(""),
-    points: str = Form("[]"),
-    accuracy: str = Form(""),
-    x_api_token: str = Header(None),
+    coords: str = Form(""), street: str = Form(""), points: str = Form("[]"),
+    accuracy: str = Form(""), x_api_token: str = Header(None),
 ):
     if not API_TOKEN or x_api_token != API_TOKEN:
         raise HTTPException(403, "Forbidden")
-    s = await _get_session(request)
-    if not s or s["role"] not in ("user", "curator"):
-        raise HTTPException(401, "Not authenticated")
     try:
         contents = await image.read()
         file_obj = io.BytesIO(contents)
@@ -344,6 +323,7 @@ async def upload_image(
         return JSONResponse({"ok": False, "error": "Upload failed"}, status_code=500)
 
 
+# ===== E2E канал: куратор → получатель =====
 @app.post("/api/onetime")
 async def create_onetime(
     request: Request,
@@ -352,7 +332,6 @@ async def create_onetime(
     request_id: str = Form(...), expires_at: str = Form(...),
     nonce: str = Form(...), signature: str = Form(...),
 ):
-    s = await _require_role(request, "curator")
     if not _RE_UUID.match(request_id) or _b64_len(nonce) < 16 or _b64_len(nonce) > 32:
         raise HTTPException(400, "Bad request_id/nonce")
     if _b64_len(recipient_pub_x) != 32 or _b64_len(ephemeral_pub) != 32:
@@ -375,11 +354,14 @@ async def create_onetime(
     exp_dt = datetime.fromtimestamp(exp_ts, tz=timezone.utc)
     if exp_dt <= _now():
         raise HTTPException(410, "Request expired")
-    payload = "|".join([
-        recipient_id, recipient_pub_x, ephemeral_pub,
-        request_id, expires_at, nonce, iv, server_hash,
-    ])
-    if not _verify_ed25519(s["pub_ed"], payload.encode(), signature):
+    payload = "|".join([recipient_id, recipient_pub_x, ephemeral_pub, request_id, expires_at, nonce, iv, server_hash])
+    # Публичный ключ куратора берём из БД по recipient? Нет — куратор подписывает своим pub_ed.
+    # Куратор идентифицируется по pub_ed из активной сессии (cookie). Но сейчас проверяем по pub_ed куратора, сохранённому в bootstrap.
+    async with db_pool.acquire() as con:
+        cur = await con.fetchrow("SELECT pub_ed FROM users WHERE role='curator' AND revoked_at IS NULL LIMIT 1")
+    if not cur:
+        raise HTTPException(401, "Curator not bootstrapped")
+    if not _verify_ed25519(cur["pub_ed"], payload.encode(), signature):
         raise HTTPException(401, "Invalid curator signature")
     async with db_pool.acquire() as con:
         try:
@@ -403,11 +385,7 @@ async def create_onetime(
 
 
 @app.post("/api/onetime/{code}/fetch")
-async def fetch_onetime(
-    request: Request, code: str,
-    recipient_pub_ed: str = Form(...), recipient_sig: str = Form(...),
-):
-    s = await _require_role(request, "user")
+async def fetch_onetime(request: Request, code: str, recipient_pub_ed: str = Form(...), recipient_sig: str = Form(...)):
     if not _RE_CODE.match(code) or _b64_len(recipient_pub_ed) != 32:
         raise HTTPException(400, "Bad input")
     try:
@@ -424,7 +402,7 @@ async def fetch_onetime(
         row = await con.fetchrow("SELECT * FROM onetime WHERE code=$1", code)
         if not row or row["expires_at"] < _now():
             raise HTTPException(404, "Not found or expired")
-        if row["recipient_id"] != s["user_id"] or hashlib.sha256(base64.b64decode(recipient_pub_ed)).hexdigest() != row["recipient_id"]:
+        if hashlib.sha256(base64.b64decode(recipient_pub_ed)).hexdigest() != row["recipient_id"]:
             raise HTTPException(403, "Recipient mismatch")
         sig_h = _sha256_hex(recipient_sig.encode())
         try:
@@ -433,34 +411,20 @@ async def fetch_onetime(
             raise HTTPException(409, "Replay detected")
         if row["state"] in ("delivered", "acknowledged"):
             if row["delivered_at"] and (_now() - row["delivered_at"]).total_seconds() <= ACK_GRACE:
-                return {
-                    "ok": True, "state": row["state"],
-                    "ciphertext": row["ciphertext"], "ephemeral_pub": row["ephemeral_pub"],
-                    "iv": row["iv"], "ciphertext_hash": row["ciphertext_hash"], "redelivery": True,
-                }
+                return {"ok": True, "state": row["state"], "ciphertext": row["ciphertext"], "ephemeral_pub": row["ephemeral_pub"], "iv": row["iv"], "ciphertext_hash": row["ciphertext_hash"], "redelivery": True}
             raise HTTPException(409, "Already delivered")
         await con.execute("UPDATE onetime SET state='delivered', delivered_at=now() WHERE code=$1 AND state='created'", code)
-        return {
-            "ok": True, "state": "delivered",
-            "ciphertext": row["ciphertext"], "ephemeral_pub": row["ephemeral_pub"],
-            "iv": row["iv"], "ciphertext_hash": row["ciphertext_hash"], "redelivery": False,
-        }
+        return {"ok": True, "state": "delivered", "ciphertext": row["ciphertext"], "ephemeral_pub": row["ephemeral_pub"], "iv": row["iv"], "ciphertext_hash": row["ciphertext_hash"], "redelivery": False}
 
 
 @app.post("/api/onetime/{code}/ack")
-async def ack_onetime(
-    request: Request, code: str,
-    recipient_pub_ed: str = Form(...), recipient_ack_sig: str = Form(...),
-):
-    s = await _require_role(request, "user")
+async def ack_onetime(request: Request, code: str, recipient_pub_ed: str = Form(...), recipient_ack_sig: str = Form(...)):
     if not _RE_CODE.match(code) or _b64_len(recipient_pub_ed) != 32 or _b64_len(recipient_ack_sig) != 64:
         raise HTTPException(400, "Bad input")
     async with db_pool.acquire() as con:
         row = await con.fetchrow("SELECT * FROM onetime WHERE code=$1", code)
         if not row or row["expires_at"] < _now():
             raise HTTPException(404, "Not found or expired")
-        if row["recipient_id"] != s["user_id"]:
-            raise HTTPException(403, "Recipient mismatch")
         if row["state"] != "delivered":
             raise HTTPException(409, "Not delivered")
         msg = f"ack|{code}|{row['ciphertext_hash']}".encode()
