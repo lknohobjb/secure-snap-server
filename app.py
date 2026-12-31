@@ -1,5 +1,6 @@
 import asyncio
 
+# ФИКС ДЛЯ PYTHON 3.14
 _loop = asyncio.new_event_loop()
 asyncio.set_event_loop(_loop)
 
@@ -8,16 +9,20 @@ import os
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-from fastapi import FastAPI, UploadFile, File, Form
+from fastapi import FastAPI, UploadFile, File, Form, Header, HTTPException
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.middleware.cors import CORSMiddleware
 from telethon import TelegramClient
 from telethon.sessions import StringSession
 
+# ============================================================
+#   ДАННЫЕ ИЗ ПЕРЕМЕННЫХ ОКРУЖЕНИЯ RENDER
+# ============================================================
 API_ID = int(os.environ["TG_API_ID"])
 API_HASH = os.environ["TG_API_HASH"]
 SESSION_STR = os.environ["TG_SESSION"]
+API_TOKEN = os.environ["sk_live_xxxxxxxxxxxxxxxxxxxx"]  # <-- добавь в Render Environment
 
 client = TelegramClient(StringSession(SESSION_STR), API_ID, API_HASH)
 
@@ -35,16 +40,12 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(lifespan=lifespan)
 
-# РАЗРЕШАЕМ ЗАПРОСЫ С VERCEL
+# CORS: только домен Vercel
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[
-        "https://secure-snap-moch.vercel.app",
-        "https://*.vercel.app",
-        "*",
-    ],
+    allow_origins=["https://secure-snap-moch.vercel.app"],
     allow_credentials=False,
-    allow_methods=["*"],
+    allow_methods=["POST", "OPTIONS"],
     allow_headers=["*"],
 )
 
@@ -55,13 +56,19 @@ async def upload_image(
     coords: str = Form(""),
     street: str = Form(""),
     points: str = Form("[]"),
+    accuracy: str = Form(""),
+    x_api_token: str = Header(None),
 ):
+    # Проверка токена
+    if x_api_token != API_TOKEN:
+        raise HTTPException(status_code=403, detail="Forbidden")
+
     try:
         contents = await image.read()
         file_obj = io.BytesIO(contents)
         file_obj.name = "screenshot.png"
 
-        # ТОЛЬКО КООРДИНАТЫ
+        # Только координаты (как ты просил)
         caption = coords.strip() if coords else ""
 
         await client.send_file("me", file_obj, caption=caption)
@@ -91,5 +98,6 @@ else:
 
 if __name__ == "__main__":
     import uvicorn
+
     port = int(os.environ.get("PORT", 8000))
     uvicorn.run(app, host="0.0.0.0", port=port)
