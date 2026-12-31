@@ -2,138 +2,99 @@ import asyncio
 _loop = asyncio.new_event_loop()
 asyncio.set_event_loop(_loop)
 
-import io
-import os
-import re
-import time
-import json
-import base64
-import hashlib
-import secrets
+import io, os, re, time, json, base64, hashlib, secrets
 from contextlib import asynccontextmanager
+from datetime import datetime, timezone, timedelta
 from pathlib import Path
 
-from fastapi import FastAPI, UploadFile, File, Form, Header, HTTPException, Request
+import asyncpg
+from fastapi import FastAPI, UploadFile, File, Form, Header, HTTPException, Request, Response
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.middleware.cors import CORSMiddleware
 from telethon import TelegramClient
 from telethon.sessions import StringSession
-
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 from cryptography.exceptions import InvalidSignature
 
-# ============================================================
-#   ENV
-# ============================================================
 API_ID = int(os.environ["TG_API_ID"])
 API_HASH = os.environ["TG_API_HASH"]
 SESSION_STR = os.environ["TG_SESSION"]
-API_TOKEN = os.environ.get("API_TOKEN", "")  # для /api/upload и как транспортный пропуск к Render
-CURATOR_PUBLIC_KEY_B64 = os.environ.get("CURATOR_PUBLIC_KEY", "")
+API_TOKEN = os.environ.get("API_TOKEN", "")
+CURATOR_BOOTSTRAP_SECRET = os.environ.get("CURATOR_BOOTSTRAP_SECRET", "")
+DATABASE_URL = os.environ["DATABASE_URL"]
+SESSION_TTL = int(os.environ.get("SESSION_TTL", "86400"))
 ONE_TIME_TTL = int(os.environ.get("ONE_TIME_TTL", "600"))
 ACK_GRACE = int(os.environ.get("ACK_GRACE", "120"))
-MAX_TTL_SECONDS = int(os.environ.get("MAX_TTL_SECONDS", "1800"))
 MAX_CIPHERTEXT_BYTES = int(os.environ.get("MAX_CIPHERTEXT_BYTES", str(5 * 1024 * 1024)))
 MAX_BODY_BYTES = int(os.environ.get("MAX_BODY_BYTES", str(6 * 1024 * 1024)))
-MAX_ACTIVE_RECORDS = int(os.environ.get("MAX_ACTIVE_RECORDS", "200"))
-MAX_ACTIVE_PER_RECIPIENT = int(os.environ.get("MAX_ACTIVE_PER_RECIPIENT", "10"))
 
 client = TelegramClient(StringSession(SESSION_STR), API_ID, API_HASH)
+db_pool: asyncpg.Pool | None = None
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    global db_pool
+    db_pool = await asyncpg.create_pool(DATABASE_URL, min_size=1, max_size=5)
+    await _init_db()
     await client.connect()
     if not await client.is_user_authorized():
         raise RuntimeError("Сессия Telethon не авторизована — обнови TG_SESSION")
     me = await client.get_me()
-    # только имя и username, без секретов
     print(f"✅ Авторизован как {me.first_name} (@{me.username})")
     yield
     await client.disconnect()
+    await db_pool.close()
+
+
+async def _init_db():
+    async with db_pool.acquire() as con:
+        await con.execute("""
+        CREATE TABLE IF NOT EXISTS users(
+          id TEXT PRIMARY KEY, role TEXT NOT NULL, pub_ed TEXT NOT NULL, pub_x TEXT NOT NULL,
+          key_version INT NOT NULL DEFAULT 1,
+          created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+          revoked_at TIMESTAMPTZ NULL,
+          last_seen TIMESTAMPTZ NULL
+        );
+        CREATE TABLE IF NOT EXISTS nonces(
+          id TEXT PRIMARY KEY, user_id TEXT NULL, nonce TEXT NOT NULL,
+          expires_at TIMESTAMPTZ NOT NULL, used BOOL NOT NULL DEFAULT FALSE
+        );
+        CREATE TABLE IF NOT EXISTS sessions(
+          token_hash TEXT PRIMARY KEY, user_id TEXT NOT NULL,
+          expires_at TIMESTAMPTZ NOT NULL, created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+          ip_hash TEXT NULL
+        );
+        CREATE TABLE IF NOT EXISTS onetime(
+          code TEXT PRIMARY KEY, state TEXT NOT NULL,
+          ciphertext TEXT NOT NULL, ephemeral_pub TEXT NOT NULL, iv TEXT NOT NULL,
+          recipient_id TEXT NOT NULL, ciphertext_hash TEXT NOT NULL,
+          request_id TEXT NOT NULL, nonce TEXT NOT NULL,
+          expires_at TIMESTAMPTZ NOT NULL, created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+          delivered_at TIMESTAMPTZ NULL
+        );
+        CREATE TABLE IF NOT EXISTS used_nonces(nonce TEXT PRIMARY KEY, expires_at TIMESTAMPTZ NOT NULL);
+        CREATE TABLE IF NOT EXISTS used_request_ids(request_id TEXT PRIMARY KEY, expires_at TIMESTAMPTZ NOT NULL);
+        CREATE TABLE IF NOT EXISTS used_signatures(sig_hash TEXT PRIMARY KEY, expires_at TIMESTAMPTZ NOT NULL);
+        CREATE TABLE IF NOT EXISTS bootstrap_meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS login_attempts(user_id TEXT NOT NULL, ip_hash TEXT NOT NULL, ts TIMESTAMPTZ NOT NULL DEFAULT now());
+        """)
 
 
 app = FastAPI(lifespan=lifespan)
-
-# CORS — только конкретный домен. Не является механизмом авторизации.
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["https://secure-snap-moch.vercel.app"],
-    allow_credentials=False,
+    allow_credentials=True,
     allow_methods=["GET", "POST", "OPTIONS"],
-    allow_headers=["Content-Type", "X-API-Token"],
+    allow_headers=["Content-Type", "X-API-Token", "X-Bootstrap-Secret"],
 )
 
-# ============================================================
-#   MIDDLEWARE: no-store + лимит размера тела
-# ============================================================
-@app.middleware("http")
-async def _security_middleware(request: Request, call_next):
-    # Лимит размера тела до чтения в память
-    cl = request.headers.get("content-length")
-    if cl:
-        try:
-            if int(cl) > MAX_BODY_BYTES:
-                return JSONResponse({"ok": False, "error": "Payload too large"}, status_code=413)
-        except ValueError:
-            return JSONResponse({"ok": False, "error": "Bad content-length"}, status_code=400)
-
-    response = await call_next(request)
-
-    # no-store для конфиденциальных эндпоинтов
-    path = request.url.path
-    if path.startswith("/api/onetime") or path.startswith("/api/upload"):
-        response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
-        response.headers["Pragma"] = "no-cache"
-        response.headers["X-Content-Type-Options"] = "nosniff"
-        response.headers["Referrer-Policy"] = "no-referrer"
-    return response
-
-
-# ============================================================
-#   ХРАНИЛИЩЕ ОДНОРАЗОВЫХ МАТЕРИАЛОВ (in-memory)
-#
-#   ВАЖНО: это in-memory dict. При перезапуске Render (или
-#   нескольких инстансах) активные материалы теряются и не
-#   разделяются между инстансами. Это осознанный компромисс
-#   ради «не хранить на диске». Для мульти-инстанса нужен
-#   внешний store (Redis/Postgres) — см. ONE_TIME_STORE.
-# ============================================================
-ONE_TIME: dict = {}
-USED_NONCES: dict = {}
-USED_REQUEST_IDS: dict = {}
-USED_SIGNATURES: dict = {}  # sha256(sig) -> expiry_ts
-_LOCKS: dict = {}
-_CREATE_LOCK: asyncio.Lock = asyncio.Lock()
-
-
-def _lock_for(code: str) -> asyncio.Lock:
-    lk = _LOCKS.get(code)
-    if lk is None:
-        lk = asyncio.Lock()
-        _LOCKS[code] = lk
-    return lk
-
-
-def _cleanup():
-    now = time.time()
-    for k in list(ONE_TIME.keys()):
-        v = ONE_TIME[k]
-        if now - v["created"] > ONE_TIME_TTL:
-            ONE_TIME.pop(k, None)
-            _LOCKS.pop(k, None)
-    for d in (USED_NONCES, USED_REQUEST_IDS, USED_SIGNATURES):
-        for k in list(d.keys()):
-            if d[k] < now:
-                d.pop(k, None)
-
-
-# ============================================================
-#   ВАЛИДАЦИЯ ФОРМАТОВ
-# ============================================================
 _RE_CODE = re.compile(r"^[A-Za-z0-9_-]{8,32}$")
 _RE_UUID = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+_RE_HEX64 = re.compile(r"^[0-9a-f]{64}$")
 
 
 def _b64_len(s: str) -> int:
@@ -143,51 +104,222 @@ def _b64_len(s: str) -> int:
         return -1
 
 
-def _validate_code(code: str) -> bool:
-    return bool(code) and bool(_RE_CODE.match(code))
-
-
-def _validate_request_id(rid: str) -> bool:
-    return bool(rid) and bool(_RE_UUID.match(rid))
-
-
-def _validate_nonce(nonce: str) -> bool:
-    n = _b64_len(nonce)
-    return 16 <= n <= 32
-
-
-def _validate_pubkey(pub_b64: str) -> bool:
-    return _b64_len(pub_b64) == 32
-
-
-def _validate_signature(sig_b64: str) -> bool:
-    return _b64_len(sig_b64) == 64
+def _sha256_hex(b: bytes) -> str:
+    return hashlib.sha256(b).hexdigest()
 
 
 def _verify_ed25519(pub_b64: str, msg: bytes, sig_b64: str) -> bool:
-    if not pub_b64 or not sig_b64:
-        return False
     try:
         pub = Ed25519PublicKey.from_public_bytes(base64.b64decode(pub_b64, validate=True))
         pub.verify(base64.b64decode(sig_b64, validate=True), msg)
         return True
-    except (InvalidSignature, ValueError, Exception):
+    except Exception:
         return False
 
 
-def _verify_curator(payload_str: str, sig_b64: str) -> bool:
-    return _verify_ed25519(CURATOR_PUBLIC_KEY_B64, payload_str.encode("utf-8"), sig_b64)
+def _ip_hash(request: Request) -> str:
+    ip = request.client.host if request.client else "unknown"
+    return _sha256_hex(ip.encode())[:16]
 
 
-def _sig_hash(sig_b64: str) -> str:
-    return hashlib.sha256(sig_b64.encode("utf-8")).hexdigest()
+def _now():
+    return datetime.now(timezone.utc)
 
 
-# ============================================================
-#   СУЩЕСТВУЮЩИЙ КАНАЛ: фото → Telegram (НЕ ИЗМЕНЁН)
-# ============================================================
+@app.middleware("http")
+async def _sec_mw(request: Request, call_next):
+    cl = request.headers.get("content-length")
+    if cl:
+        try:
+            if int(cl) > MAX_BODY_BYTES:
+                return JSONResponse({"ok": False, "error": "Payload too large"}, status_code=413)
+        except ValueError:
+            return JSONResponse({"ok": False, "error": "Bad content-length"}, status_code=400)
+    resp = await call_next(request)
+    if request.url.path.startswith("/api/"):
+        resp.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
+        resp.headers["Pragma"] = "no-cache"
+        resp.headers["X-Content-Type-Options"] = "nosniff"
+        resp.headers["Referrer-Policy"] = "no-referrer"
+    return resp
+
+
+async def _get_session(request: Request) -> dict | None:
+    token = request.cookies.get("ss_session")
+    if not token:
+        return None
+    th = _sha256_hex(token.encode())
+    async with db_pool.acquire() as con:
+        row = await con.fetchrow("""
+          SELECT s.user_id, s.expires_at, u.role, u.pub_ed, u.pub_x, u.key_version, u.revoked_at
+          FROM sessions s JOIN users u ON u.id = s.user_id
+          WHERE s.token_hash=$1
+        """, th)
+    if not row:
+        return None
+    if row["expires_at"] < _now():
+        return None
+    if row["revoked_at"] is not None:
+        return None
+    async with db_pool.acquire() as con:
+        await con.execute("UPDATE users SET last_seen=now() WHERE id=$1", row["user_id"])
+    return dict(row)
+
+
+async def _require_role(request: Request, role: str) -> dict:
+    s = await _get_session(request)
+    if not s:
+        raise HTTPException(401, "Not authenticated")
+    if s["role"] != role:
+        raise HTTPException(403, "Forbidden")
+    return s
+
+
+@app.post("/api/bootstrap/curator")
+async def bootstrap_curator(
+    pub_ed: str = Form(...),
+    pub_x: str = Form(...),
+    device_label: str = Form(""),
+    x_bootstrap_secret: str = Header(None),
+):
+    if not CURATOR_BOOTSTRAP_SECRET or x_bootstrap_secret != CURATOR_BOOTSTRAP_SECRET:
+        raise HTTPException(403, "Forbidden")
+    if _b64_len(pub_ed) != 32 or _b64_len(pub_x) != 32:
+        raise HTTPException(400, "Bad public key")
+    async with db_pool.acquire() as con:
+        meta = await con.fetchrow("SELECT value FROM bootstrap_meta WHERE key='curator_bootstrapped'")
+        if meta and meta["value"] == "true":
+            raise HTTPException(409, "Curator already bootstrapped")
+        curator_id = _sha256_hex(base64.b64decode(pub_ed))
+        try:
+            await con.execute("""
+              INSERT INTO users(id, role, pub_ed, pub_x, key_version)
+              VALUES($1,'curator',$2,$3,1)
+            """, curator_id, pub_ed, pub_x)
+        except asyncpg.UniqueViolationError:
+            raise HTTPException(409, "Curator already exists")
+        await con.execute("""
+          INSERT INTO bootstrap_meta(key,value) VALUES('curator_bootstrapped','true')
+          ON CONFLICT (key) DO UPDATE SET value='true'
+        """)
+    return {"ok": True, "user_id": curator_id, "role": "curator"}
+
+
+@app.post("/api/users/register")
+async def register_user(pub_ed: str = Form(...), pub_x: str = Form(...)):
+    if _b64_len(pub_ed) != 32 or _b64_len(pub_x) != 32:
+        raise HTTPException(400, "Bad public key")
+    user_id = _sha256_hex(base64.b64decode(pub_ed))
+    async with db_pool.acquire() as con:
+        try:
+            await con.execute("""
+              INSERT INTO users(id, role, pub_ed, pub_x, key_version)
+              VALUES($1,'user',$2,$3,1)
+            """, user_id, pub_ed, pub_x)
+        except asyncpg.UniqueViolationError:
+            raise HTTPException(409, "User already exists")
+    return {"ok": True, "user_id": user_id, "role": "user"}
+
+
+@app.post("/api/auth/nonce")
+async def auth_nonce(request: Request):
+    iph = _ip_hash(request)
+    async with db_pool.acquire() as con:
+        cnt = await con.fetchval("""
+          SELECT COUNT(*) FROM login_attempts WHERE ip_hash=$1 AND ts > now() - interval '1 minute'
+        """, iph)
+        if cnt and cnt > 30:
+            raise HTTPException(429, "Too many requests")
+        await con.execute("INSERT INTO login_attempts(user_id, ip_hash) VALUES('-', $1)", iph)
+        nonce_id = secrets.token_urlsafe(12)
+        nonce = base64.b64encode(secrets.token_bytes(32)).decode()
+        exp = _now() + timedelta(seconds=60)
+        await con.execute("INSERT INTO nonces(id, nonce, expires_at) VALUES($1,$2,$3)", nonce_id, nonce, exp)
+    return {"ok": True, "nonce_id": nonce_id, "nonce": nonce}
+
+
+@app.post("/api/auth/login")
+async def auth_login(
+    request: Request, response: Response,
+    nonce_id: str = Form(...), user_id: str = Form(...), signature: str = Form(...),
+):
+    iph = _ip_hash(request)
+    async with db_pool.acquire() as con:
+        fails = await con.fetchval("""
+          SELECT COUNT(*) FROM login_attempts WHERE user_id=$1 AND ip_hash=$2 AND ts > now() - interval '5 minutes'
+        """, user_id, iph)
+        if fails and fails >= 5:
+            raise HTTPException(429, "Too many attempts")
+        nonce_row = await con.fetchrow("SELECT nonce, expires_at, used FROM nonces WHERE id=$1", nonce_id)
+        if not nonce_row or nonce_row["used"] or nonce_row["expires_at"] < _now():
+            raise HTTPException(401, "Invalid nonce")
+        user = await con.fetchrow("SELECT id, role, pub_ed, revoked_at FROM users WHERE id=$1", user_id)
+        if not user or user["revoked_at"] is not None:
+            raise HTTPException(401, "Invalid user")
+        if not _verify_ed25519(user["pub_ed"], nonce_row["nonce"].encode(), signature):
+            await con.execute("INSERT INTO login_attempts(user_id, ip_hash) VALUES($1,$2)", user_id, iph)
+            raise HTTPException(401, "Bad signature")
+        await con.execute("UPDATE nonces SET used=TRUE WHERE id=$1", nonce_id)
+        token = secrets.token_urlsafe(32)
+        token_hash = _sha256_hex(token.encode())
+        exp = _now() + timedelta(seconds=SESSION_TTL)
+        await con.execute("""
+          INSERT INTO sessions(token_hash, user_id, expires_at, ip_hash)
+          VALUES($1,$2,$3,$4)
+        """, token_hash, user_id, exp, iph)
+    response.set_cookie(
+        key="ss_session", value=token, httponly=True, secure=True,
+        samesite="strict", max_age=SESSION_TTL, path="/"
+    )
+    return {"ok": True, "user_id": user_id, "role": user["role"]}
+
+
+@app.post("/api/auth/logout")
+async def auth_logout(request: Request, response: Response):
+    token = request.cookies.get("ss_session")
+    if token:
+        th = _sha256_hex(token.encode())
+        async with db_pool.acquire() as con:
+            await con.execute("DELETE FROM sessions WHERE token_hash=$1", th)
+    response.delete_cookie("ss_session", path="/")
+    return {"ok": True}
+
+
+@app.post("/api/auth/revoke-all")
+async def revoke_all(request: Request):
+    s = await _get_session(request)
+    if not s:
+        raise HTTPException(401, "Not authenticated")
+    async with db_pool.acquire() as con:
+        await con.execute("DELETE FROM sessions WHERE user_id=$1", s["user_id"])
+    return {"ok": True}
+
+
+@app.get("/api/me")
+async def me(request: Request):
+    s = await _get_session(request)
+    if not s:
+        raise HTTPException(401, "Not authenticated")
+    return {
+        "ok": True, "user_id": s["user_id"], "role": s["role"],
+        "pub_ed": s["pub_ed"], "pub_x": s["pub_x"], "key_version": s["key_version"],
+    }
+
+
+@app.get("/api/users")
+async def list_users(request: Request):
+    await _require_role(request, "curator")
+    async with db_pool.acquire() as con:
+        rows = await con.fetch("""
+          SELECT id, pub_ed, pub_x, key_version, created_at, last_seen, revoked_at
+          FROM users WHERE role='user' ORDER BY created_at DESC LIMIT 500
+        """)
+    return {"ok": True, "users": [dict(r) for r in rows]}
+
+
 @app.post("/api/upload")
 async def upload_image(
+    request: Request,
     image: UploadFile = File(...),
     coords: str = Form(""),
     street: str = Form(""),
@@ -196,7 +328,10 @@ async def upload_image(
     x_api_token: str = Header(None),
 ):
     if not API_TOKEN or x_api_token != API_TOKEN:
-        raise HTTPException(status_code=403, detail="Forbidden")
+        raise HTTPException(403, "Forbidden")
+    s = await _get_session(request)
+    if not s or s["role"] not in ("user", "curator"):
+        raise HTTPException(401, "Not authenticated")
     try:
         contents = await image.read()
         file_obj = io.BytesIO(contents)
@@ -209,268 +344,143 @@ async def upload_image(
         return JSONResponse({"ok": False, "error": "Upload failed"}, status_code=500)
 
 
-# ============================================================
-#   НОВЫЙ КАНАЛ: одноразовая E2E-доставка
-#   Авторизация — Ed25519-подпись куратора / получателя.
-#   API_TOKEN здесь НЕ используется.
-# ============================================================
-
 @app.post("/api/onetime")
 async def create_onetime(
-    ciphertext: str = Form(...),
-    ephemeral_pub: str = Form(...),
-    iv: str = Form(...),
-    recipient_id: str = Form(...),
-    recipient_pub_x: str = Form(...),
-    request_id: str = Form(...),
-    expires_at: str = Form(...),
-    nonce: str = Form(...),
-    signature: str = Form(...),
+    request: Request,
+    ciphertext: str = Form(...), ephemeral_pub: str = Form(...), iv: str = Form(...),
+    recipient_id: str = Form(...), recipient_pub_x: str = Form(...),
+    request_id: str = Form(...), expires_at: str = Form(...),
+    nonce: str = Form(...), signature: str = Form(...),
 ):
-    _cleanup()
-
-    # Валидация форматов
-    if not _validate_request_id(request_id):
-        raise HTTPException(400, "Bad request_id")
-    if not _validate_nonce(nonce):
-        raise HTTPException(400, "Bad nonce")
-    if not _validate_pubkey(recipient_pub_x):
-        raise HTTPException(400, "Bad recipient_pub_x")
-    if not _validate_pubkey(ephemeral_pub):
-        raise HTTPException(400, "Bad ephemeral_pub")
-    if not _validate_signature(signature):
-        raise HTTPException(400, "Bad signature")
-    if _b64_len(iv) != 12:
-        raise HTTPException(400, "Bad iv")
-
-    # recipient_id — это hex sha256 от публичного Ed25519 получателя (64 hex)
-    if not re.match(r"^[0-9a-f]{64}$", recipient_id):
+    s = await _require_role(request, "curator")
+    if not _RE_UUID.match(request_id) or _b64_len(nonce) < 16 or _b64_len(nonce) > 32:
+        raise HTTPException(400, "Bad request_id/nonce")
+    if _b64_len(recipient_pub_x) != 32 or _b64_len(ephemeral_pub) != 32:
+        raise HTTPException(400, "Bad pubkey")
+    if _b64_len(signature) != 64 or _b64_len(iv) != 12:
+        raise HTTPException(400, "Bad signature/iv")
+    if not _RE_HEX64.match(recipient_id):
         raise HTTPException(400, "Bad recipient_id")
-
-    # Размер шифротекста
     try:
         raw_ct = base64.b64decode(ciphertext, validate=True)
     except Exception:
         raise HTTPException(400, "Bad ciphertext")
     if len(raw_ct) > MAX_CIPHERTEXT_BYTES:
         raise HTTPException(413, "Ciphertext too large")
-
-    server_hash = hashlib.sha256(raw_ct).hexdigest()
-
-    # Срок
+    server_hash = _sha256_hex(raw_ct)
     try:
         exp_ts = float(expires_at)
     except Exception:
         raise HTTPException(400, "Bad expires_at")
-    now = time.time()
-    if exp_ts <= now:
+    exp_dt = datetime.fromtimestamp(exp_ts, tz=timezone.utc)
+    if exp_dt <= _now():
         raise HTTPException(410, "Request expired")
-    if exp_ts - now > MAX_TTL_SECONDS:
-        raise HTTPException(400, "TTL too large")
-
-    # nonce / request_id / signature — одноразовые
-    if nonce in USED_NONCES:
-        raise HTTPException(409, "Nonce already used")
-    if request_id in USED_REQUEST_IDS:
-        raise HTTPException(409, "request_id already used")
-    sig_h = _sig_hash(signature)
-    if sig_h in USED_SIGNATURES:
-        raise HTTPException(409, "Signature already used")
-
-    # Подпись куратора: recipient_id | recipient_pub_x | ephemeral_pub | request_id | expires_at | nonce | iv | sha256(ciphertext)
     payload = "|".join([
-        recipient_id,
-        recipient_pub_x,
-        ephemeral_pub,
-        request_id,
-        expires_at,
-        nonce,
-        iv,
-        server_hash,
+        recipient_id, recipient_pub_x, ephemeral_pub,
+        request_id, expires_at, nonce, iv, server_hash,
     ])
-    if not _verify_curator(payload, signature):
+    if not _verify_ed25519(s["pub_ed"], payload.encode(), signature):
         raise HTTPException(401, "Invalid curator signature")
-
-    async with _CREATE_LOCK:
-        if len(ONE_TIME) >= MAX_ACTIVE_RECORDS:
-            raise HTTPException(429, "Too many active records")
-        per_rec = sum(1 for v in ONE_TIME.values() if v["recipient_id"] == recipient_id)
-        if per_rec >= MAX_ACTIVE_PER_RECIPIENT:
-            raise HTTPException(429, "Too many active records for recipient")
-
-        # Анти-подмена: recipient_pub_x не должен уже использоваться для другого recipient_id
-        for v in ONE_TIME.values():
-            if v["recipient_pub_x"] == recipient_pub_x and v["recipient_id"] != recipient_id:
-                raise HTTPException(409, "recipient_pub_x mismatch")
-
+    async with db_pool.acquire() as con:
+        try:
+            await con.execute("INSERT INTO used_nonces(nonce, expires_at) VALUES($1,$2)", nonce, exp_dt)
+            await con.execute("INSERT INTO used_request_ids(request_id, expires_at) VALUES($1,$2)", request_id, exp_dt)
+        except asyncpg.UniqueViolationError:
+            raise HTTPException(409, "Replay detected")
+        active = await con.fetchval("SELECT COUNT(*) FROM onetime WHERE expires_at > now()")
+        if active >= 1000:
+            raise HTTPException(429, "Too many active")
+        rec = await con.fetchval("SELECT COUNT(*) FROM onetime WHERE recipient_id=$1 AND expires_at > now()", recipient_id)
+        if rec >= 20:
+            raise HTTPException(429, "Too many for recipient")
         code = secrets.token_urlsafe(9)
-        ONE_TIME[code] = {
-            "state": "created",
-            "ciphertext": ciphertext,
-            "ephemeral_pub": ephemeral_pub,
-            "iv": iv,
-            "recipient_id": recipient_id,
-            "recipient_pub_x": recipient_pub_x,
-            "ciphertext_hash": server_hash,
-            "request_id": request_id,
-            "nonce": nonce,
-            "expires_at": exp_ts,
-            "created": now,
-            "views_left": 1,
-            "delivered_at": None,
-        }
-
-        USED_NONCES[nonce] = exp_ts + ACK_GRACE
-        USED_REQUEST_IDS[request_id] = exp_ts + ACK_GRACE
-        USED_SIGNATURES[sig_h] = exp_ts + ACK_GRACE
-
+        await con.execute("""
+          INSERT INTO onetime(code, state, ciphertext, ephemeral_pub, iv, recipient_id,
+            ciphertext_hash, request_id, nonce, expires_at)
+          VALUES($1,'created',$2,$3,$4,$5,$6,$7,$8,$9)
+        """, code, ciphertext, ephemeral_pub, iv, recipient_id, server_hash, request_id, nonce, exp_dt)
     return {"ok": True, "code": code}
 
 
 @app.post("/api/onetime/{code}/fetch")
 async def fetch_onetime(
-    code: str,
-    recipient_pub_ed: str = Form(...),
-    recipient_sig: str = Form(...),
+    request: Request, code: str,
+    recipient_pub_ed: str = Form(...), recipient_sig: str = Form(...),
 ):
-    _cleanup()
-    if not _validate_code(code):
-        raise HTTPException(400, "Bad code")
-    if not _validate_pubkey(recipient_pub_ed):
-        raise HTTPException(400, "Bad recipient_pub_ed")
-
-    # recipient_sig = base64(sig)|timestamp
+    s = await _require_role(request, "user")
+    if not _RE_CODE.match(code) or _b64_len(recipient_pub_ed) != 32:
+        raise HTTPException(400, "Bad input")
     try:
         sig_part, ts_part = recipient_sig.rsplit("|", 1)
         ts_val = float(ts_part)
     except Exception:
-        raise HTTPException(400, "Bad recipient_sig format")
-    if not _validate_signature(sig_part):
-        raise HTTPException(400, "Bad recipient_sig")
+        raise HTTPException(400, "Bad sig format")
     if abs(time.time() - ts_val) > 300:
-        raise HTTPException(401, "Stale recipient signature")
-
-    lk = _lock_for(code)
-    async with lk:
-        item = ONE_TIME.get(code)
-        if not item:
+        raise HTTPException(401, "Stale signature")
+    msg = f"{code}|{recipient_pub_ed}|{int(ts_val)}".encode()
+    if not _verify_ed25519(recipient_pub_ed, msg, sig_part):
+        raise HTTPException(401, "Bad recipient signature")
+    async with db_pool.acquire() as con:
+        row = await con.fetchrow("SELECT * FROM onetime WHERE code=$1", code)
+        if not row or row["expires_at"] < _now():
             raise HTTPException(404, "Not found or expired")
-        if time.time() > item["expires_at"]:
-            ONE_TIME.pop(code, None)
-            _LOCKS.pop(code, None)
-            raise HTTPException(410, "Expired")
-
-        # Владение ключом: sha256(recipient_pub_ed) == recipient_id
-        pub_ed_raw = base64.b64decode(recipient_pub_ed, validate=True)
-        if hashlib.sha256(pub_ed_raw).hexdigest() != item["recipient_id"]:
+        if row["recipient_id"] != s["user_id"] or hashlib.sha256(base64.b64decode(recipient_pub_ed)).hexdigest() != row["recipient_id"]:
             raise HTTPException(403, "Recipient mismatch")
-
-        # Подпись получателя: code | recipient_pub_ed | timestamp
-        msg = f"{code}|{recipient_pub_ed}|{int(ts_val)}".encode("utf-8")
-        if not _verify_ed25519(recipient_pub_ed, msg, sig_part):
-            raise HTTPException(401, "Invalid recipient signature")
-
-        sig_h = _sig_hash(recipient_sig)
-        if sig_h in USED_SIGNATURES:
-            raise HTTPException(409, "Signature already used")
-
-        # Повторная выдача в пределах ACK_GRACE
-        if item["state"] in ("delivered", "acknowledged"):
-            if item["delivered_at"] and (time.time() - item["delivered_at"]) <= ACK_GRACE:
-                USED_SIGNATURES[sig_h] = item["expires_at"] + ACK_GRACE
+        sig_h = _sha256_hex(recipient_sig.encode())
+        try:
+            await con.execute("INSERT INTO used_signatures(sig_hash, expires_at) VALUES($1,$2)", sig_h, row["expires_at"])
+        except asyncpg.UniqueViolationError:
+            raise HTTPException(409, "Replay detected")
+        if row["state"] in ("delivered", "acknowledged"):
+            if row["delivered_at"] and (_now() - row["delivered_at"]).total_seconds() <= ACK_GRACE:
                 return {
-                    "ok": True,
-                    "state": item["state"],
-                    "ciphertext": item["ciphertext"],
-                    "ephemeral_pub": item["ephemeral_pub"],
-                    "iv": item["iv"],
-                    "ciphertext_hash": item["ciphertext_hash"],
-                    "redelivery": True,
+                    "ok": True, "state": row["state"],
+                    "ciphertext": row["ciphertext"], "ephemeral_pub": row["ephemeral_pub"],
+                    "iv": row["iv"], "ciphertext_hash": row["ciphertext_hash"], "redelivery": True,
                 }
             raise HTTPException(409, "Already delivered")
-
-        if item["views_left"] <= 0:
-            raise HTTPException(409, "Already delivered")
-
-        item["views_left"] -= 1
-        item["state"] = "delivered"
-        item["delivered_at"] = time.time()
-        USED_SIGNATURES[sig_h] = item["expires_at"] + ACK_GRACE
-
+        await con.execute("UPDATE onetime SET state='delivered', delivered_at=now() WHERE code=$1 AND state='created'", code)
         return {
-            "ok": True,
-            "state": item["state"],
-            "ciphertext": item["ciphertext"],
-            "ephemeral_pub": item["ephemeral_pub"],
-            "iv": item["iv"],
-            "ciphertext_hash": item["ciphertext_hash"],
-            "redelivery": False,
+            "ok": True, "state": "delivered",
+            "ciphertext": row["ciphertext"], "ephemeral_pub": row["ephemeral_pub"],
+            "iv": row["iv"], "ciphertext_hash": row["ciphertext_hash"], "redelivery": False,
         }
 
 
 @app.post("/api/onetime/{code}/ack")
 async def ack_onetime(
-    code: str,
-    recipient_pub_ed: str = Form(...),
-    recipient_ack_sig: str = Form(...),
+    request: Request, code: str,
+    recipient_pub_ed: str = Form(...), recipient_ack_sig: str = Form(...),
 ):
-    _cleanup()
-    if not _validate_code(code):
-        raise HTTPException(400, "Bad code")
-    if not _validate_pubkey(recipient_pub_ed):
-        raise HTTPException(400, "Bad recipient_pub_ed")
-    if not _validate_signature(recipient_ack_sig):
-        raise HTTPException(400, "Bad ack signature")
-
-    lk = _lock_for(code)
-    async with lk:
-        item = ONE_TIME.get(code)
-        if not item:
+    s = await _require_role(request, "user")
+    if not _RE_CODE.match(code) or _b64_len(recipient_pub_ed) != 32 or _b64_len(recipient_ack_sig) != 64:
+        raise HTTPException(400, "Bad input")
+    async with db_pool.acquire() as con:
+        row = await con.fetchrow("SELECT * FROM onetime WHERE code=$1", code)
+        if not row or row["expires_at"] < _now():
             raise HTTPException(404, "Not found or expired")
-        if time.time() > item["expires_at"]:
-            ONE_TIME.pop(code, None)
-            _LOCKS.pop(code, None)
-            raise HTTPException(410, "Expired")
-
-        # Удаление только из state == delivered
-        if item["state"] != "delivered":
-            raise HTTPException(409, "Not delivered")
-
-        pub_ed_raw = base64.b64decode(recipient_pub_ed, validate=True)
-        if hashlib.sha256(pub_ed_raw).hexdigest() != item["recipient_id"]:
+        if row["recipient_id"] != s["user_id"]:
             raise HTTPException(403, "Recipient mismatch")
-
-        msg = f"ack|{code}|{item['ciphertext_hash']}".encode("utf-8")
+        if row["state"] != "delivered":
+            raise HTTPException(409, "Not delivered")
+        msg = f"ack|{code}|{row['ciphertext_hash']}".encode()
         if not _verify_ed25519(recipient_pub_ed, msg, recipient_ack_sig):
-            raise HTTPException(401, "Invalid ack signature")
-
-        sig_h = _sig_hash(recipient_ack_sig)
-        if sig_h in USED_SIGNATURES:
-            raise HTTPException(409, "Signature already used")
-        USED_SIGNATURES[sig_h] = item["expires_at"] + ACK_GRACE
-
-        item["state"] = "acknowledged"
-        ONE_TIME.pop(code, None)
-        _LOCKS.pop(code, None)
-
+            raise HTTPException(401, "Bad ack signature")
+        sig_h = _sha256_hex(recipient_ack_sig.encode())
+        try:
+            await con.execute("INSERT INTO used_signatures(sig_hash, expires_at) VALUES($1,$2)", sig_h, row["expires_at"])
+        except asyncpg.UniqueViolationError:
+            raise HTTPException(409, "Replay detected")
+        await con.execute("DELETE FROM onetime WHERE code=$1", code)
     return {"ok": True, "state": "deleted"}
 
 
-# ============================================================
-#   СТАТИКА
-# ============================================================
 BASE_DIR = Path(__file__).resolve().parent
-candidates = [BASE_DIR.parent / "public", BASE_DIR / "public"]
-PUBLIC_DIR = None
-for c in candidates:
+for c in [BASE_DIR.parent / "public", BASE_DIR / "public"]:
     if c.exists():
-        PUBLIC_DIR = c
+        app.mount("/", StaticFiles(directory=c, html=True), name="static")
         break
-if PUBLIC_DIR:
-    app.mount("/", StaticFiles(directory=PUBLIC_DIR, html=True), name="static")
-
 
 if __name__ == "__main__":
     import uvicorn
-    port = int(os.environ.get("PORT", 8000))
-    uvicorn.run(app, host="0.0.0.0", port=port)
+    uvicorn.run(app, host="0.0.0.0", port=int(os.environ.get("PORT", 8000)))
