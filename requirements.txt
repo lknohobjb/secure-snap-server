@@ -3,3 +3,4 @@ uvicorn[standard]==0.30.6
 python-multipart==0.0.9
 telethon==1.36.0
 cryptography>=41.0.0
+asyncpg
