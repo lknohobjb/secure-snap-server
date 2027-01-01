@@ -8,7 +8,7 @@ from datetime import datetime, timezone, timedelta
 from pathlib import Path
 
 import asyncpg
-from fastapi import FastAPI, UploadFile, File, Form, Header, HTTPException, Request, Response
+from fastapi import FastAPI, UploadFile, File, Form, Header, HTTPException, Request
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.middleware.cors import CORSMiddleware
@@ -95,9 +95,9 @@ app = FastAPI(lifespan=lifespan)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["https://secure-snap-moch.vercel.app"],
-    allow_credentials=True,
+    allow_credentials=False,
     allow_methods=["GET", "POST", "OPTIONS"],
-    allow_headers=["Content-Type", "X-API-Token", "X-Bootstrap-Secret"],
+    allow_headers=["Content-Type", "Authorization", "X-API-Token", "X-Bootstrap-Secret"],
 )
 
 _RE_CODE = re.compile(r"^[A-Za-z0-9_-]{8,32}$")
@@ -132,6 +132,13 @@ def _ip_hash(request: Request) -> str:
 
 def _now():
     return datetime.now(timezone.utc)
+
+
+def _get_bearer(request: Request) -> str | None:
+    auth = request.headers.get("authorization") or ""
+    if auth.lower().startswith("bearer "):
+        return auth[7:].strip()
+    return None
 
 
 @app.middleware("http")
@@ -226,15 +233,14 @@ async def auth_nonce(request: Request):
         if cnt and cnt > 60:
             raise HTTPException(429, "Too many requests")
         nonce_id = secrets.token_urlsafe(12)
-        nonce_bytes = secrets.token_bytes(32)
-        nonce_b64 = base64.b64encode(nonce_bytes).decode()
+        nonce_b64 = base64.b64encode(secrets.token_bytes(32)).decode()
         exp = _now() + timedelta(seconds=60)
         await con.execute("INSERT INTO nonces(id, nonce, expires_at) VALUES($1,$2,$3)", nonce_id, nonce_b64, exp)
     return {"ok": True, "nonce_id": nonce_id, "nonce": nonce_b64}
 
 
 @app.post("/api/auth/login")
-async def auth_login(request: Request, response: Response, nonce_id: str = Form(...), user_id: str = Form(...), signature: str = Form(...)):
+async def auth_login(request: Request, nonce_id: str = Form(...), user_id: str = Form(...), signature: str = Form(...)):
     iph = _ip_hash(request)
     async with db_pool.acquire() as con:
         fails = await con.fetchval("SELECT COUNT(*) FROM login_attempts WHERE user_id=$1 AND ip_hash=$2 AND ts > now() - interval '5 minutes'", user_id, iph)
@@ -246,7 +252,6 @@ async def auth_login(request: Request, response: Response, nonce_id: str = Form(
         user = await con.fetchrow("SELECT id, role, pub_ed, revoked_at FROM users WHERE id=$1", user_id)
         if not user or user["revoked_at"] is not None:
             raise HTTPException(401, "Invalid user")
-        # ВАЖНО: клиент подписывает декодированные байты nonce (fromB64), не base64-строку
         try:
             nonce_bytes = base64.b64decode(nonce_row["nonce"], validate=True)
         except Exception:
@@ -259,24 +264,22 @@ async def auth_login(request: Request, response: Response, nonce_id: str = Form(
         token_hash = _sha256_hex(token.encode())
         exp = _now() + timedelta(seconds=SESSION_TTL)
         await con.execute("INSERT INTO sessions(token_hash, user_id, expires_at, ip_hash) VALUES($1,$2,$3,$4)", token_hash, user_id, exp, iph)
-    response.set_cookie(key="ss_session", value=token, httponly=True, secure=True, samesite="strict", max_age=SESSION_TTL, path="/")
-    return {"ok": True, "user_id": user_id, "role": user["role"]}
+    return {"ok": True, "token": token, "user_id": user_id, "role": user["role"]}
 
 
 @app.post("/api/auth/logout")
-async def auth_logout(request: Request, response: Response):
-    token = request.cookies.get("ss_session")
+async def auth_logout(request: Request):
+    token = _get_bearer(request)
     if token:
         th = _sha256_hex(token.encode())
         async with db_pool.acquire() as con:
             await con.execute("DELETE FROM sessions WHERE token_hash=$1", th)
-    response.delete_cookie("ss_session", path="/")
     return {"ok": True}
 
 
 @app.get("/api/me")
 async def me(request: Request):
-    token = request.cookies.get("ss_session")
+    token = _get_bearer(request)
     if not token:
         raise HTTPException(401, "Not authenticated")
     th = _sha256_hex(token.encode())
@@ -292,13 +295,13 @@ async def me(request: Request):
 
 @app.get("/api/users")
 async def list_users(request: Request):
-    token = request.cookies.get("ss_session")
+    token = _get_bearer(request)
     if not token:
         raise HTTPException(401, "Not authenticated")
     th = _sha256_hex(token.encode())
     async with db_pool.acquire() as con:
-        s = await con.fetchrow("SELECT user_id FROM sessions WHERE token_hash=$1", th)
-        if not s:
+        s = await con.fetchrow("SELECT user_id, expires_at FROM sessions WHERE token_hash=$1", th)
+        if not s or s["expires_at"] < _now():
             raise HTTPException(401, "Not authenticated")
         u = await con.fetchrow("SELECT role, revoked_at FROM users WHERE id=$1", s["user_id"])
         if not u or u["role"] != "curator" or u["revoked_at"] is not None:
@@ -312,7 +315,7 @@ async def list_users(request: Request):
 
 @app.get("/api/users/lookup")
 async def lookup_user(request: Request, id: str):
-    token = request.cookies.get("ss_session")
+    token = _get_bearer(request)
     if not token:
         raise HTTPException(401, "Not authenticated")
     if not _RE_HEX64.match(id):
@@ -352,6 +355,14 @@ async def upload_image(request: Request, image: UploadFile = File(...), coords: 
 
 @app.post("/api/onetime")
 async def create_onetime(request: Request, ciphertext: str = Form(...), ephemeral_pub: str = Form(...), iv: str = Form(...), recipient_id: str = Form(...), recipient_pub_x: str = Form(...), request_id: str = Form(...), expires_at: str = Form(...), nonce: str = Form(...), signature: str = Form(...)):
+    token = _get_bearer(request)
+    if not token:
+        raise HTTPException(401, "Not authenticated")
+    th = _sha256_hex(token.encode())
+    async with db_pool.acquire() as con:
+        s = await con.fetchrow("SELECT s.user_id, s.expires_at, u.role, u.revoked_at FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.token_hash=$1", th)
+    if not s or s["expires_at"] < _now() or s["revoked_at"] is not None or s["role"] != "curator":
+        raise HTTPException(403, "Forbidden")
     if not _RE_UUID.match(request_id) or _b64_len(nonce) < 16 or _b64_len(nonce) > 32:
         raise HTTPException(400, "Bad request_id/nonce")
     if _b64_len(recipient_pub_x) != 32 or _b64_len(ephemeral_pub) != 32:
@@ -404,6 +415,14 @@ async def create_onetime(request: Request, ciphertext: str = Form(...), ephemera
 
 @app.post("/api/onetime/{code}/fetch")
 async def fetch_onetime(request: Request, code: str, recipient_pub_ed: str = Form(...), recipient_sig: str = Form(...)):
+    token = _get_bearer(request)
+    if not token:
+        raise HTTPException(401, "Not authenticated")
+    th = _sha256_hex(token.encode())
+    async with db_pool.acquire() as con:
+        s = await con.fetchrow("SELECT s.user_id, s.expires_at, u.role, u.revoked_at FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.token_hash=$1", th)
+    if not s or s["expires_at"] < _now() or s["revoked_at"] is not None or s["role"] != "user":
+        raise HTTPException(403, "Forbidden")
     if not _RE_CODE.match(code) or _b64_len(recipient_pub_ed) != 32:
         raise HTTPException(400, "Bad input")
     try:
@@ -420,7 +439,7 @@ async def fetch_onetime(request: Request, code: str, recipient_pub_ed: str = For
         row = await con.fetchrow("SELECT * FROM onetime WHERE code=$1", code)
         if not row or row["expires_at"] < _now():
             raise HTTPException(404, "Not found or expired")
-        if hashlib.sha256(base64.b64decode(recipient_pub_ed)).hexdigest() != row["recipient_id"]:
+        if row["recipient_id"] != s["user_id"] or hashlib.sha256(base64.b64decode(recipient_pub_ed)).hexdigest() != row["recipient_id"]:
             raise HTTPException(403, "Recipient mismatch")
         sig_h = _sha256_hex(recipient_sig.encode())
         try:
@@ -437,12 +456,22 @@ async def fetch_onetime(request: Request, code: str, recipient_pub_ed: str = For
 
 @app.post("/api/onetime/{code}/ack")
 async def ack_onetime(request: Request, code: str, recipient_pub_ed: str = Form(...), recipient_ack_sig: str = Form(...)):
+    token = _get_bearer(request)
+    if not token:
+        raise HTTPException(401, "Not authenticated")
+    th = _sha256_hex(token.encode())
+    async with db_pool.acquire() as con:
+        s = await con.fetchrow("SELECT s.user_id, s.expires_at, u.role, u.revoked_at FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.token_hash=$1", th)
+    if not s or s["expires_at"] < _now() or s["revoked_at"] is not None or s["role"] != "user":
+        raise HTTPException(403, "Forbidden")
     if not _RE_CODE.match(code) or _b64_len(recipient_pub_ed) != 32 or _b64_len(recipient_ack_sig) != 64:
         raise HTTPException(400, "Bad input")
     async with db_pool.acquire() as con:
         row = await con.fetchrow("SELECT * FROM onetime WHERE code=$1", code)
         if not row or row["expires_at"] < _now():
             raise HTTPException(404, "Not found or expired")
+        if row["recipient_id"] != s["user_id"]:
+            raise HTTPException(403, "Recipient mismatch")
         if row["state"] != "delivered":
             raise HTTPException(409, "Not delivered")
         msg = f"ack|{code}|{row['ciphertext_hash']}".encode()
