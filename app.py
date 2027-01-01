@@ -226,10 +226,11 @@ async def auth_nonce(request: Request):
         if cnt and cnt > 60:
             raise HTTPException(429, "Too many requests")
         nonce_id = secrets.token_urlsafe(12)
-        nonce = base64.b64encode(secrets.token_bytes(32)).decode()
+        nonce_bytes = secrets.token_bytes(32)
+        nonce_b64 = base64.b64encode(nonce_bytes).decode()
         exp = _now() + timedelta(seconds=60)
-        await con.execute("INSERT INTO nonces(id, nonce, expires_at) VALUES($1,$2,$3)", nonce_id, nonce, exp)
-    return {"ok": True, "nonce_id": nonce_id, "nonce": nonce}
+        await con.execute("INSERT INTO nonces(id, nonce, expires_at) VALUES($1,$2,$3)", nonce_id, nonce_b64, exp)
+    return {"ok": True, "nonce_id": nonce_id, "nonce": nonce_b64}
 
 
 @app.post("/api/auth/login")
@@ -245,7 +246,12 @@ async def auth_login(request: Request, response: Response, nonce_id: str = Form(
         user = await con.fetchrow("SELECT id, role, pub_ed, revoked_at FROM users WHERE id=$1", user_id)
         if not user or user["revoked_at"] is not None:
             raise HTTPException(401, "Invalid user")
-        if not _verify_ed25519(user["pub_ed"], nonce_row["nonce"].encode(), signature):
+        # ВАЖНО: клиент подписывает декодированные байты nonce (fromB64), не base64-строку
+        try:
+            nonce_bytes = base64.b64decode(nonce_row["nonce"], validate=True)
+        except Exception:
+            raise HTTPException(500, "Server nonce error")
+        if not _verify_ed25519(user["pub_ed"], nonce_bytes, signature):
             await con.execute("INSERT INTO login_attempts(user_id, ip_hash) VALUES($1,$2)", user_id, iph)
             raise HTTPException(401, "Bad signature")
         await con.execute("UPDATE nonces SET used=TRUE WHERE id=$1", nonce_id)
