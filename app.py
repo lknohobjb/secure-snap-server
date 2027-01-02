@@ -476,14 +476,25 @@ async def create_onetime(
         if exp_dt <= _now():
             raise HTTPException(410, "Request expired")
 
+        # Приводим все строковые поля к не-NULL
+        aad_val = aad if isinstance(aad, str) else ""
+        nonce_val = nonce if isinstance(nonce, str) else ""
+        ephemeral_val = ephemeral_pub if isinstance(ephemeral_pub, str) else ""
+        ciphertext_val = ciphertext if isinstance(ciphertext, str) else ""
+        recipient_id_val = recipient_id if isinstance(recipient_id, str) else ""
+        recipient_pub_x_val = recipient_pub_x if isinstance(recipient_pub_x, str) else ""
+        request_id_val = request_id if isinstance(request_id, str) else ""
+        if not nonce_val or not ephemeral_val or not ciphertext_val or not recipient_id_val:
+            raise HTTPException(400, "Empty required field")
+
         async with db_pool.acquire() as con:
-            rec = await con.fetchrow("SELECT pub_x, key_version FROM users WHERE id=$1 AND role='user' AND revoked_at IS NULL", recipient_id)
-        if not rec or rec["pub_x"] != recipient_pub_x:
+            rec = await con.fetchrow("SELECT pub_x, key_version FROM users WHERE id=$1 AND role='user' AND revoked_at IS NULL", recipient_id_val)
+        if not rec or rec["pub_x"] != recipient_pub_x_val:
             raise HTTPException(403, "recipient_pub_x mismatch")
         if int(rec["key_version"]) != int(key_version):
             raise HTTPException(409, "key_version mismatch")
 
-        payload = "|".join([recipient_id, recipient_pub_x, ephemeral_pub, request_id, expires_at, nonce, aad, server_hash])
+        payload = "|".join([recipient_id_val, recipient_pub_x_val, ephemeral_val, request_id_val, expires_at, nonce_val, aad_val, server_hash])
         async with db_pool.acquire() as con:
             cur = await con.fetchrow("SELECT pub_ed FROM users WHERE id=$1 AND role='curator' AND revoked_at IS NULL", s["user_id"])
         if not cur:
@@ -491,16 +502,17 @@ async def create_onetime(
         if not _verify_ed25519(cur["pub_ed"], payload.encode(), signature):
             raise HTTPException(401, "Invalid curator signature")
 
+        kv = int(key_version) if key_version else 1
         async with db_pool.acquire() as con:
             try:
-                await con.execute("INSERT INTO used_nonces(nonce, expires_at) VALUES($1,$2)", nonce, exp_dt)
-                await con.execute("INSERT INTO used_request_ids(request_id, expires_at) VALUES($1,$2)", request_id, exp_dt)
+                await con.execute("INSERT INTO used_nonces(nonce, expires_at) VALUES($1,$2)", nonce_val, exp_dt)
+                await con.execute("INSERT INTO used_request_ids(request_id, expires_at) VALUES($1,$2)", request_id_val, exp_dt)
             except asyncpg.UniqueViolationError:
                 raise HTTPException(409, "Replay detected")
             active = await con.fetchval("SELECT COUNT(*) FROM onetime WHERE expires_at > now()")
             if active >= 1000:
                 raise HTTPException(429, "Too many active")
-            rec_cnt = await con.fetchval("SELECT COUNT(*) FROM onetime WHERE recipient_id=$1 AND expires_at > now()", recipient_id)
+            rec_cnt = await con.fetchval("SELECT COUNT(*) FROM onetime WHERE recipient_id=$1 AND expires_at > now()", recipient_id_val)
             if rec_cnt >= 20:
                 raise HTTPException(429, "Too many for recipient")
             code = secrets.token_urlsafe(9)
@@ -508,13 +520,16 @@ async def create_onetime(
               INSERT INTO onetime(code, state, ciphertext, ephemeral_pub, nonce_b64, recipient_id,
                 ciphertext_hash, request_id, aad, key_version, expires_at)
               VALUES($1,'created',$2,$3,$4,$5,$6,$7,$8,$9,$10)
-            """, code, ciphertext, ephemeral_pub, nonce, recipient_id, server_hash, request_id, aad, key_version, exp_dt)
+            """, code, ciphertext_val, ephemeral_val, nonce_val, recipient_id_val, server_hash, request_id_val, aad_val, kv, exp_dt)
         return {"ok": True, "code": code}
     except HTTPException:
         raise
+    except asyncpg.NotNullViolationError as e:
+        print("create_onetime NotNullViolationError:", repr(e))
+        raise HTTPException(400, f"Bad request: {type(e).__name__}: {str(e)[:200]}")
     except Exception as e:
         print("create_onetime error:", repr(e))
-        raise HTTPException(400, f"Bad request: {type(e).__name__}")
+        raise HTTPException(400, f"Bad request: {type(e).__name__}: {str(e)[:200]}")
 
 
 @app.post("/api/onetime/{code}/fetch")
