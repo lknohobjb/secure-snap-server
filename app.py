@@ -101,6 +101,7 @@ async def _init_db():
         ALTER TABLE onetime ADD COLUMN IF NOT EXISTS aad TEXT NOT NULL DEFAULT '';
         ALTER TABLE onetime ADD COLUMN IF NOT EXISTS key_version INT NOT NULL DEFAULT 1;
         ALTER TABLE onetime ADD COLUMN IF NOT EXISTS nonce_b64 TEXT NOT NULL DEFAULT '';
+        ALTER TABLE onetime DROP COLUMN IF EXISTS iv;
         CREATE TABLE IF NOT EXISTS used_nonces(nonce TEXT PRIMARY KEY, expires_at TIMESTAMPTZ NOT NULL);
         CREATE TABLE IF NOT EXISTS used_request_ids(request_id TEXT PRIMARY KEY, expires_at TIMESTAMPTZ NOT NULL);
         CREATE TABLE IF NOT EXISTS used_signatures(sig_hash TEXT PRIMARY KEY, expires_at TIMESTAMPTZ NOT NULL);
@@ -476,7 +477,6 @@ async def create_onetime(
         if exp_dt <= _now():
             raise HTTPException(410, "Request expired")
 
-        # Приводим все строковые поля к не-NULL
         aad_val = aad if isinstance(aad, str) else ""
         nonce_val = nonce if isinstance(nonce, str) else ""
         ephemeral_val = ephemeral_pub if isinstance(ephemeral_pub, str) else ""
