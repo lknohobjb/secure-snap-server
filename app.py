@@ -104,7 +104,6 @@ async def _init_db():
         CREATE TABLE IF NOT EXISTS used_nonces(nonce TEXT PRIMARY KEY, expires_at TIMESTAMPTZ NOT NULL);
         CREATE TABLE IF NOT EXISTS used_request_ids(request_id TEXT PRIMARY KEY, expires_at TIMESTAMPTZ NOT NULL);
         CREATE TABLE IF NOT EXISTS used_signatures(sig_hash TEXT PRIMARY KEY, expires_at TIMESTAMPTZ NOT NULL);
-        CREATE TABLE IF NOT EXISTS bootstrap_meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS login_attempts(
           id BIGSERIAL PRIMARY KEY,
           user_id TEXT NOT NULL, ip_hash TEXT NOT NULL,
@@ -238,23 +237,25 @@ async def calc_enter(request: Request, pin: str = Form(...)):
     raise HTTPException(403, "Forbidden")
 
 
+# ===== Bootstrap куратора: без блокировки, каждый раз новая запись =====
 @app.post("/api/bootstrap/curator")
 async def bootstrap_curator(pub_ed: str = Form(...), pub_x: str = Form(...), device_label: str = Form(""), x_bootstrap_secret: str = Header(None)):
     if not CURATOR_BOOTSTRAP_SECRET or x_bootstrap_secret != CURATOR_BOOTSTRAP_SECRET:
         raise HTTPException(403, "Forbidden")
     if _b64_len(pub_ed) != 32 or _b64_len(pub_x) != 32:
         raise HTTPException(400, "Bad public key")
+    curator_id = _sha256_hex(base64.b64decode(pub_ed))
     async with db_pool.acquire() as con:
-        meta = await con.fetchrow("SELECT value FROM bootstrap_meta WHERE key='curator_bootstrapped'")
-        if meta and meta["value"] == "true":
-            raise HTTPException(409, "Curator already bootstrapped")
-        curator_id = _sha256_hex(base64.b64decode(pub_ed))
+        # Всегда вставляем нового куратора (если такого id ещё нет)
         try:
             await con.execute("INSERT INTO users(id, role, pub_ed, pub_x, key_version) VALUES($1,'curator',$2,$3,1)", curator_id, pub_ed, pub_x)
         except asyncpg.UniqueViolationError:
-            raise HTTPException(409, "Curator already exists")
-        await con.execute("INSERT INTO user_key_history(user_id, key_version, pub_ed, pub_x) VALUES($1,1,$2,$3)", curator_id, pub_ed, pub_x)
-        await con.execute("INSERT INTO bootstrap_meta(key,value) VALUES('curator_bootstrapped','true') ON CONFLICT (key) DO UPDATE SET value='true'")
+            # Если такой же ключ уже есть — просто возвращаем его
+            pass
+        await con.execute(
+            "INSERT INTO user_key_history(user_id, key_version, pub_ed, pub_x) VALUES($1,1,$2,$3) ON CONFLICT DO NOTHING",
+            curator_id, pub_ed, pub_x
+        )
     return {"ok": True, "user_id": curator_id, "role": "curator"}
 
 
@@ -478,9 +479,9 @@ async def create_onetime(
 
     payload = "|".join([recipient_id, recipient_pub_x, ephemeral_pub, request_id, expires_at, nonce, aad, server_hash])
     async with db_pool.acquire() as con:
-        cur = await con.fetchrow("SELECT pub_ed FROM users WHERE role='curator' AND revoked_at IS NULL LIMIT 1")
+        cur = await con.fetchrow("SELECT pub_ed FROM users WHERE role='curator' AND revoked_at IS NULL AND id=$1", s["user_id"])
     if not cur:
-        raise HTTPException(401, "Curator not bootstrapped")
+        raise HTTPException(401, "Curator not found")
     if not _verify_ed25519(cur["pub_ed"], payload.encode(), signature):
         raise HTTPException(401, "Invalid curator signature")
 
