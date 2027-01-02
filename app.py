@@ -31,6 +31,7 @@ MAX_CIPHERTEXT_BYTES = int(os.environ.get("MAX_CIPHERTEXT_BYTES", str(5 * 1024 *
 MAX_BODY_BYTES = int(os.environ.get("MAX_BODY_BYTES", str(6 * 1024 * 1024)))
 CALC_MAX_FAILS = int(os.environ.get("CALC_MAX_FAILS", "5"))
 CALC_WINDOW_MIN = int(os.environ.get("CALC_WINDOW_MIN", "5"))
+KEY_VERSION_DEFAULT = int(os.environ.get("KEY_VERSION_DEFAULT", "1"))
 
 client = TelegramClient(StringSession(SESSION_STR), API_ID, API_HASH)
 db_pool: asyncpg.Pool | None = None
@@ -55,11 +56,23 @@ async def _init_db():
     async with db_pool.acquire() as con:
         await con.execute("""
         CREATE TABLE IF NOT EXISTS users(
-          id TEXT PRIMARY KEY, role TEXT NOT NULL, pub_ed TEXT NOT NULL, pub_x TEXT NOT NULL,
+          id TEXT PRIMARY KEY,
+          role TEXT NOT NULL,
+          pub_ed TEXT NOT NULL,
+          pub_x TEXT NOT NULL,
           key_version INT NOT NULL DEFAULT 1,
           created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
           revoked_at TIMESTAMPTZ NULL,
           last_seen TIMESTAMPTZ NULL
+        );
+        CREATE TABLE IF NOT EXISTS user_key_history(
+          user_id TEXT NOT NULL,
+          key_version INT NOT NULL,
+          pub_ed TEXT NOT NULL,
+          pub_x TEXT NOT NULL,
+          created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+          revoked_at TIMESTAMPTZ NULL,
+          PRIMARY KEY (user_id, key_version)
         );
         CREATE TABLE IF NOT EXISTS nonces(
           id TEXT PRIMARY KEY, user_id TEXT NULL, nonce TEXT NOT NULL,
@@ -71,11 +84,18 @@ async def _init_db():
           ip_hash TEXT NULL
         );
         CREATE TABLE IF NOT EXISTS onetime(
-          code TEXT PRIMARY KEY, state TEXT NOT NULL,
-          ciphertext TEXT NOT NULL, ephemeral_pub TEXT NOT NULL, iv TEXT NOT NULL,
-          recipient_id TEXT NOT NULL, ciphertext_hash TEXT NOT NULL,
-          request_id TEXT NOT NULL, nonce TEXT NOT NULL,
-          expires_at TIMESTAMPTZ NOT NULL, created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+          code TEXT PRIMARY KEY,
+          state TEXT NOT NULL,
+          ciphertext TEXT NOT NULL,
+          ephemeral_pub TEXT NOT NULL,
+          nonce_b64 TEXT NOT NULL,
+          recipient_id TEXT NOT NULL,
+          ciphertext_hash TEXT NOT NULL,
+          request_id TEXT NOT NULL,
+          aad TEXT NOT NULL DEFAULT '',
+          key_version INT NOT NULL DEFAULT 1,
+          expires_at TIMESTAMPTZ NOT NULL,
+          created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
           delivered_at TIMESTAMPTZ NULL
         );
         ALTER TABLE onetime ADD COLUMN IF NOT EXISTS aad TEXT NOT NULL DEFAULT '';
@@ -91,6 +111,8 @@ async def _init_db():
           ts TIMESTAMPTZ NOT NULL DEFAULT now()
         );
         CREATE INDEX IF NOT EXISTS idx_attempts_user_ip_ts ON login_attempts(user_id, ip_hash, ts);
+        CREATE INDEX IF NOT EXISTS idx_onetime_recipient ON onetime(recipient_id);
+        CREATE INDEX IF NOT EXISTS idx_onetime_expires ON onetime(expires_at);
         """)
 
 
@@ -144,6 +166,24 @@ def _get_bearer(request: Request) -> str | None:
     return None
 
 
+async def _active_session(request: Request, role: str) -> dict:
+    token = _get_bearer(request)
+    if not token:
+        raise HTTPException(401, "Not authenticated")
+    th = _sha256_hex(token.encode())
+    async with db_pool.acquire() as con:
+        row = await con.fetchrow("""
+          SELECT s.user_id, s.expires_at, u.role, u.pub_ed, u.pub_x, u.key_version, u.revoked_at
+          FROM sessions s JOIN users u ON u.id = s.user_id
+          WHERE s.token_hash=$1
+        """, th)
+    if not row or row["expires_at"] < _now() or row["revoked_at"] is not None:
+        raise HTTPException(401, "Not authenticated")
+    if row["role"] != role:
+        raise HTTPException(403, "Forbidden")
+    return dict(row)
+
+
 @app.middleware("http")
 async def _sec_mw(request: Request, call_next):
     cl = request.headers.get("content-length")
@@ -159,6 +199,8 @@ async def _sec_mw(request: Request, call_next):
         resp.headers["Pragma"] = "no-cache"
         resp.headers["X-Content-Type-Options"] = "nosniff"
         resp.headers["Referrer-Policy"] = "no-referrer"
+        resp.headers["X-Frame-Options"] = "DENY"
+        resp.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
     return resp
 
 
@@ -211,6 +253,7 @@ async def bootstrap_curator(pub_ed: str = Form(...), pub_x: str = Form(...), dev
             await con.execute("INSERT INTO users(id, role, pub_ed, pub_x, key_version) VALUES($1,'curator',$2,$3,1)", curator_id, pub_ed, pub_x)
         except asyncpg.UniqueViolationError:
             raise HTTPException(409, "Curator already exists")
+        await con.execute("INSERT INTO user_key_history(user_id, key_version, pub_ed, pub_x) VALUES($1,1,$2,$3)", curator_id, pub_ed, pub_x)
         await con.execute("INSERT INTO bootstrap_meta(key,value) VALUES('curator_bootstrapped','true') ON CONFLICT (key) DO UPDATE SET value='true'")
     return {"ok": True, "user_id": curator_id, "role": "curator"}
 
@@ -221,7 +264,6 @@ async def register_user(pub_ed: str = Form(...), pub_x: str = Form(...)):
         raise HTTPException(400, "Bad public key")
     user_id = _sha256_hex(base64.b64decode(pub_ed))
     async with db_pool.acquire() as con:
-        # pub_x не должен быть занят другим user_id
         conflict = await con.fetchval("SELECT id FROM users WHERE pub_x=$1 AND id<>$2", pub_x, user_id)
         if conflict:
             raise HTTPException(409, "pub_x already used by another user")
@@ -229,7 +271,37 @@ async def register_user(pub_ed: str = Form(...), pub_x: str = Form(...)):
             await con.execute("INSERT INTO users(id, role, pub_ed, pub_x, key_version) VALUES($1,'user',$2,$3,1)", user_id, pub_ed, pub_x)
         except asyncpg.UniqueViolationError:
             pass
+        await con.execute("INSERT INTO user_key_history(user_id, key_version, pub_ed, pub_x) VALUES($1,1,$2,$3) ON CONFLICT DO NOTHING", user_id, pub_ed, pub_x)
     return {"ok": True, "user_id": user_id, "role": "user"}
+
+
+# ===== Ротация ключей (PCS-подобная мера) =====
+@app.post("/api/users/rotate")
+async def rotate_user_keys(request: Request, pub_ed: str = Form(...), pub_x: str = Form(...)):
+    token = _get_bearer(request)
+    if not token:
+        raise HTTPException(401, "Not authenticated")
+    if _b64_len(pub_ed) != 32 or _b64_len(pub_x) != 32:
+        raise HTTPException(400, "Bad public key")
+    new_id = _sha256_hex(base64.b64decode(pub_ed))
+    th = _sha256_hex(token.encode())
+    async with db_pool.acquire() as con:
+        s = await con.fetchrow("SELECT user_id, expires_at FROM sessions WHERE token_hash=$1", th)
+        if not s or s["expires_at"] < _now():
+            raise HTTPException(401, "Not authenticated")
+        old_id = s["user_id"]
+        old = await con.fetchrow("SELECT key_version, role FROM users WHERE id=$1", old_id)
+        if not old:
+            raise HTTPException(404, "User not found")
+        new_version = int(old["key_version"]) + 1
+        conflict = await con.fetchval("SELECT id FROM users WHERE pub_x=$1 AND id<>$2", pub_x, new_id)
+        if conflict:
+            raise HTTPException(409, "pub_x already used")
+        await con.execute("UPDATE users SET revoked_at=now() WHERE id=$1", old_id)
+        await con.execute("INSERT INTO users(id, role, pub_ed, pub_x, key_version) VALUES($1,$2,$3,$4,$5)", new_id, old["role"], pub_ed, pub_x, new_version)
+        await con.execute("INSERT INTO user_key_history(user_id, key_version, pub_ed, pub_x) VALUES($1,$2,$3,$4)", new_id, new_version, pub_ed, pub_x)
+        await con.execute("DELETE FROM sessions WHERE user_id=$1", old_id)
+    return {"ok": True, "user_id": new_id, "key_version": new_version}
 
 
 @app.post("/api/auth/nonce")
@@ -374,14 +446,7 @@ async def create_onetime(
     key_version: int = Form(1),
     signature: str = Form(...),
 ):
-    token = _get_bearer(request)
-    if not token:
-        raise HTTPException(401, "Not authenticated")
-    th = _sha256_hex(token.encode())
-    async with db_pool.acquire() as con:
-        s = await con.fetchrow("SELECT s.user_id, s.expires_at, u.role, u.revoked_at FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.token_hash=$1", th)
-    if not s or s["expires_at"] < _now() or s["revoked_at"] is not None or s["role"] != "curator":
-        raise HTTPException(403, "Forbidden")
+    s = await _active_session(request, "curator")
     if not _RE_UUID.match(request_id) or _b64_len(nonce) != 24:
         raise HTTPException(400, "Bad request_id/nonce")
     if _b64_len(recipient_pub_x) != 32 or _b64_len(ephemeral_pub) != 32:
@@ -405,11 +470,12 @@ async def create_onetime(
     if exp_dt <= _now():
         raise HTTPException(410, "Request expired")
 
-    # Проверка, что recipient_pub_x принадлежит recipient_id
     async with db_pool.acquire() as con:
-        rec = await con.fetchrow("SELECT pub_x FROM users WHERE id=$1 AND role='user' AND revoked_at IS NULL", recipient_id)
+        rec = await con.fetchrow("SELECT pub_x, key_version FROM users WHERE id=$1 AND role='user' AND revoked_at IS NULL", recipient_id)
     if not rec or rec["pub_x"] != recipient_pub_x:
         raise HTTPException(403, "recipient_pub_x mismatch")
+    if int(rec["key_version"]) != int(key_version):
+        raise HTTPException(409, "key_version mismatch")
 
     payload = "|".join([recipient_id, recipient_pub_x, ephemeral_pub, request_id, expires_at, nonce, aad, server_hash])
     async with db_pool.acquire() as con:
@@ -433,23 +499,16 @@ async def create_onetime(
             raise HTTPException(429, "Too many for recipient")
         code = secrets.token_urlsafe(9)
         await con.execute("""
-          INSERT INTO onetime(code, state, ciphertext, ephemeral_pub, iv, nonce_b64, recipient_id,
-            ciphertext_hash, request_id, nonce, expires_at, aad, key_version)
-          VALUES($1,'created',$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
-        """, code, ciphertext, ephemeral_pub, nonce, nonce, recipient_id, server_hash, request_id, nonce, exp_dt, aad, key_version)
+          INSERT INTO onetime(code, state, ciphertext, ephemeral_pub, nonce_b64, recipient_id,
+            ciphertext_hash, request_id, aad, key_version, expires_at)
+          VALUES($1,'created',$2,$3,$4,$5,$6,$7,$8,$9,$10)
+        """, code, ciphertext, ephemeral_pub, nonce, recipient_id, server_hash, request_id, aad, key_version, exp_dt)
     return {"ok": True, "code": code}
 
 
 @app.post("/api/onetime/{code}/fetch")
 async def fetch_onetime(request: Request, code: str, recipient_pub_ed: str = Form(...), recipient_sig: str = Form(...)):
-    token = _get_bearer(request)
-    if not token:
-        raise HTTPException(401, "Not authenticated")
-    th = _sha256_hex(token.encode())
-    async with db_pool.acquire() as con:
-        s = await con.fetchrow("SELECT s.user_id, s.expires_at, u.role, u.revoked_at FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.token_hash=$1", th)
-    if not s or s["expires_at"] < _now() or s["revoked_at"] is not None or s["role"] != "user":
-        raise HTTPException(403, "Forbidden")
+    s = await _active_session(request, "user")
     if not _RE_CODE.match(code) or _b64_len(recipient_pub_ed) != 32:
         raise HTTPException(400, "Bad input")
     try:
@@ -475,22 +534,15 @@ async def fetch_onetime(request: Request, code: str, recipient_pub_ed: str = For
             raise HTTPException(409, "Replay detected")
         if row["state"] in ("delivered", "acknowledged"):
             if row["delivered_at"] and (_now() - row["delivered_at"]).total_seconds() <= ACK_GRACE:
-                return {"ok": True, "state": row["state"], "ciphertext": row["ciphertext"], "ephemeral_pub": row["ephemeral_pub"], "nonce": row["nonce_b64"] or row["iv"], "aad": row["aad"], "key_version": row["key_version"], "ciphertext_hash": row["ciphertext_hash"], "redelivery": True}
+                return {"ok": True, "state": row["state"], "ciphertext": row["ciphertext"], "ephemeral_pub": row["ephemeral_pub"], "nonce": row["nonce_b64"], "aad": row["aad"], "key_version": row["key_version"], "ciphertext_hash": row["ciphertext_hash"], "redelivery": True}
             raise HTTPException(409, "Already delivered")
         await con.execute("UPDATE onetime SET state='delivered', delivered_at=now() WHERE code=$1 AND state='created'", code)
-        return {"ok": True, "state": "delivered", "ciphertext": row["ciphertext"], "ephemeral_pub": row["ephemeral_pub"], "nonce": row["nonce_b64"] or row["iv"], "aad": row["aad"], "key_version": row["key_version"], "ciphertext_hash": row["ciphertext_hash"], "redelivery": False}
+        return {"ok": True, "state": "delivered", "ciphertext": row["ciphertext"], "ephemeral_pub": row["ephemeral_pub"], "nonce": row["nonce_b64"], "aad": row["aad"], "key_version": row["key_version"], "ciphertext_hash": row["ciphertext_hash"], "redelivery": False}
 
 
 @app.post("/api/onetime/{code}/ack")
 async def ack_onetime(request: Request, code: str, recipient_pub_ed: str = Form(...), recipient_ack_sig: str = Form(...)):
-    token = _get_bearer(request)
-    if not token:
-        raise HTTPException(401, "Not authenticated")
-    th = _sha256_hex(token.encode())
-    async with db_pool.acquire() as con:
-        s = await con.fetchrow("SELECT s.user_id, s.expires_at, u.role, u.revoked_at FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.token_hash=$1", th)
-    if not s or s["expires_at"] < _now() or s["revoked_at"] is not None or s["role"] != "user":
-        raise HTTPException(403, "Forbidden")
+    s = await _active_session(request, "user")
     if not _RE_CODE.match(code) or _b64_len(recipient_pub_ed) != 32 or _b64_len(recipient_ack_sig) != 64:
         raise HTTPException(400, "Bad input")
     async with db_pool.acquire() as con:
