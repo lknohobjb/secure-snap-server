@@ -205,8 +205,8 @@ async def _sec_mw(request: Request, call_next):
 
 
 @app.post("/api/calc/enter")
-async def calc_enter(pin: str = Form(...), request: Request = None):
-    iph = _ip_hash(request) if request else "unknown"
+async def calc_enter(request: Request, pin: str = Form(...)):
+    iph = _ip_hash(request)
     if USER_PIN and pin == USER_PIN:
         try:
             async with db_pool.acquire() as con:
@@ -275,7 +275,6 @@ async def register_user(pub_ed: str = Form(...), pub_x: str = Form(...)):
     return {"ok": True, "user_id": user_id, "role": "user"}
 
 
-# ===== Ротация ключей (PCS-подобная мера) =====
 @app.post("/api/users/rotate")
 async def rotate_user_keys(request: Request, pub_ed: str = Form(...), pub_x: str = Form(...)):
     token = _get_bearer(request)
