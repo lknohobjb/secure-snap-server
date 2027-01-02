@@ -78,6 +78,9 @@ async def _init_db():
           expires_at TIMESTAMPTZ NOT NULL, created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
           delivered_at TIMESTAMPTZ NULL
         );
+        ALTER TABLE onetime ADD COLUMN IF NOT EXISTS aad TEXT NOT NULL DEFAULT '';
+        ALTER TABLE onetime ADD COLUMN IF NOT EXISTS key_version INT NOT NULL DEFAULT 1;
+        ALTER TABLE onetime ADD COLUMN IF NOT EXISTS nonce_b64 TEXT NOT NULL DEFAULT '';
         CREATE TABLE IF NOT EXISTS used_nonces(nonce TEXT PRIMARY KEY, expires_at TIMESTAMPTZ NOT NULL);
         CREATE TABLE IF NOT EXISTS used_request_ids(request_id TEXT PRIMARY KEY, expires_at TIMESTAMPTZ NOT NULL);
         CREATE TABLE IF NOT EXISTS used_signatures(sig_hash TEXT PRIMARY KEY, expires_at TIMESTAMPTZ NOT NULL);
@@ -218,6 +221,10 @@ async def register_user(pub_ed: str = Form(...), pub_x: str = Form(...)):
         raise HTTPException(400, "Bad public key")
     user_id = _sha256_hex(base64.b64decode(pub_ed))
     async with db_pool.acquire() as con:
+        # pub_x не должен быть занят другим user_id
+        conflict = await con.fetchval("SELECT id FROM users WHERE pub_x=$1 AND id<>$2", pub_x, user_id)
+        if conflict:
+            raise HTTPException(409, "pub_x already used by another user")
         try:
             await con.execute("INSERT INTO users(id, role, pub_ed, pub_x, key_version) VALUES($1,'user',$2,$3,1)", user_id, pub_ed, pub_x)
         except asyncpg.UniqueViolationError:
@@ -354,7 +361,19 @@ async def upload_image(request: Request, image: UploadFile = File(...), coords: 
 
 
 @app.post("/api/onetime")
-async def create_onetime(request: Request, ciphertext: str = Form(...), ephemeral_pub: str = Form(...), iv: str = Form(...), recipient_id: str = Form(...), recipient_pub_x: str = Form(...), request_id: str = Form(...), expires_at: str = Form(...), nonce: str = Form(...), signature: str = Form(...)):
+async def create_onetime(
+    request: Request,
+    ciphertext: str = Form(...),
+    ephemeral_pub: str = Form(...),
+    nonce: str = Form(...),
+    recipient_id: str = Form(...),
+    recipient_pub_x: str = Form(...),
+    request_id: str = Form(...),
+    expires_at: str = Form(...),
+    aad: str = Form(""),
+    key_version: int = Form(1),
+    signature: str = Form(...),
+):
     token = _get_bearer(request)
     if not token:
         raise HTTPException(401, "Not authenticated")
@@ -363,12 +382,12 @@ async def create_onetime(request: Request, ciphertext: str = Form(...), ephemera
         s = await con.fetchrow("SELECT s.user_id, s.expires_at, u.role, u.revoked_at FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.token_hash=$1", th)
     if not s or s["expires_at"] < _now() or s["revoked_at"] is not None or s["role"] != "curator":
         raise HTTPException(403, "Forbidden")
-    if not _RE_UUID.match(request_id) or _b64_len(nonce) < 16 or _b64_len(nonce) > 32:
+    if not _RE_UUID.match(request_id) or _b64_len(nonce) != 24:
         raise HTTPException(400, "Bad request_id/nonce")
     if _b64_len(recipient_pub_x) != 32 or _b64_len(ephemeral_pub) != 32:
         raise HTTPException(400, "Bad pubkey")
-    if _b64_len(signature) != 64 or _b64_len(iv) != 12:
-        raise HTTPException(400, "Bad signature/iv")
+    if _b64_len(signature) != 64:
+        raise HTTPException(400, "Bad signature")
     if not _RE_HEX64.match(recipient_id):
         raise HTTPException(400, "Bad recipient_id")
     try:
@@ -385,13 +404,21 @@ async def create_onetime(request: Request, ciphertext: str = Form(...), ephemera
     exp_dt = datetime.fromtimestamp(exp_ts, tz=timezone.utc)
     if exp_dt <= _now():
         raise HTTPException(410, "Request expired")
-    payload = "|".join([recipient_id, recipient_pub_x, ephemeral_pub, request_id, expires_at, nonce, iv, server_hash])
+
+    # Проверка, что recipient_pub_x принадлежит recipient_id
+    async with db_pool.acquire() as con:
+        rec = await con.fetchrow("SELECT pub_x FROM users WHERE id=$1 AND role='user' AND revoked_at IS NULL", recipient_id)
+    if not rec or rec["pub_x"] != recipient_pub_x:
+        raise HTTPException(403, "recipient_pub_x mismatch")
+
+    payload = "|".join([recipient_id, recipient_pub_x, ephemeral_pub, request_id, expires_at, nonce, aad, server_hash])
     async with db_pool.acquire() as con:
         cur = await con.fetchrow("SELECT pub_ed FROM users WHERE role='curator' AND revoked_at IS NULL LIMIT 1")
     if not cur:
         raise HTTPException(401, "Curator not bootstrapped")
     if not _verify_ed25519(cur["pub_ed"], payload.encode(), signature):
         raise HTTPException(401, "Invalid curator signature")
+
     async with db_pool.acquire() as con:
         try:
             await con.execute("INSERT INTO used_nonces(nonce, expires_at) VALUES($1,$2)", nonce, exp_dt)
@@ -401,15 +428,15 @@ async def create_onetime(request: Request, ciphertext: str = Form(...), ephemera
         active = await con.fetchval("SELECT COUNT(*) FROM onetime WHERE expires_at > now()")
         if active >= 1000:
             raise HTTPException(429, "Too many active")
-        rec = await con.fetchval("SELECT COUNT(*) FROM onetime WHERE recipient_id=$1 AND expires_at > now()", recipient_id)
-        if rec >= 20:
+        rec_cnt = await con.fetchval("SELECT COUNT(*) FROM onetime WHERE recipient_id=$1 AND expires_at > now()", recipient_id)
+        if rec_cnt >= 20:
             raise HTTPException(429, "Too many for recipient")
         code = secrets.token_urlsafe(9)
         await con.execute("""
-          INSERT INTO onetime(code, state, ciphertext, ephemeral_pub, iv, recipient_id,
-            ciphertext_hash, request_id, nonce, expires_at)
-          VALUES($1,'created',$2,$3,$4,$5,$6,$7,$8,$9)
-        """, code, ciphertext, ephemeral_pub, iv, recipient_id, server_hash, request_id, nonce, exp_dt)
+          INSERT INTO onetime(code, state, ciphertext, ephemeral_pub, iv, nonce_b64, recipient_id,
+            ciphertext_hash, request_id, nonce, expires_at, aad, key_version)
+          VALUES($1,'created',$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
+        """, code, ciphertext, ephemeral_pub, nonce, nonce, recipient_id, server_hash, request_id, nonce, exp_dt, aad, key_version)
     return {"ok": True, "code": code}
 
 
@@ -448,10 +475,10 @@ async def fetch_onetime(request: Request, code: str, recipient_pub_ed: str = For
             raise HTTPException(409, "Replay detected")
         if row["state"] in ("delivered", "acknowledged"):
             if row["delivered_at"] and (_now() - row["delivered_at"]).total_seconds() <= ACK_GRACE:
-                return {"ok": True, "state": row["state"], "ciphertext": row["ciphertext"], "ephemeral_pub": row["ephemeral_pub"], "iv": row["iv"], "ciphertext_hash": row["ciphertext_hash"], "redelivery": True}
+                return {"ok": True, "state": row["state"], "ciphertext": row["ciphertext"], "ephemeral_pub": row["ephemeral_pub"], "nonce": row["nonce_b64"] or row["iv"], "aad": row["aad"], "key_version": row["key_version"], "ciphertext_hash": row["ciphertext_hash"], "redelivery": True}
             raise HTTPException(409, "Already delivered")
         await con.execute("UPDATE onetime SET state='delivered', delivered_at=now() WHERE code=$1 AND state='created'", code)
-        return {"ok": True, "state": "delivered", "ciphertext": row["ciphertext"], "ephemeral_pub": row["ephemeral_pub"], "iv": row["iv"], "ciphertext_hash": row["ciphertext_hash"], "redelivery": False}
+        return {"ok": True, "state": "delivered", "ciphertext": row["ciphertext"], "ephemeral_pub": row["ephemeral_pub"], "nonce": row["nonce_b64"] or row["iv"], "aad": row["aad"], "key_version": row["key_version"], "ciphertext_hash": row["ciphertext_hash"], "redelivery": False}
 
 
 @app.post("/api/onetime/{code}/ack")
