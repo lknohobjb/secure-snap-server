@@ -101,7 +101,6 @@ async def _init_db():
         ALTER TABLE onetime ADD COLUMN IF NOT EXISTS aad TEXT NOT NULL DEFAULT '';
         ALTER TABLE onetime ADD COLUMN IF NOT EXISTS key_version INT NOT NULL DEFAULT 1;
         ALTER TABLE onetime ADD COLUMN IF NOT EXISTS nonce_b64 TEXT NOT NULL DEFAULT '';
-        ALTER TABLE onetime DROP COLUMN IF EXISTS iv;
         CREATE TABLE IF NOT EXISTS used_nonces(nonce TEXT PRIMARY KEY, expires_at TIMESTAMPTZ NOT NULL);
         CREATE TABLE IF NOT EXISTS used_request_ids(request_id TEXT PRIMARY KEY, expires_at TIMESTAMPTZ NOT NULL);
         CREATE TABLE IF NOT EXISTS used_signatures(sig_hash TEXT PRIMARY KEY, expires_at TIMESTAMPTZ NOT NULL);
@@ -114,6 +113,27 @@ async def _init_db():
         CREATE INDEX IF NOT EXISTS idx_onetime_recipient ON onetime(recipient_id);
         CREATE INDEX IF NOT EXISTS idx_onetime_expires ON onetime(expires_at);
         """)
+
+        # === Автоочистка устаревших NOT NULL-колонок в onetime ===
+        # Узнаём все колонки таблицы onetime и удаляем те, что не используются в INSERT.
+        used_cols = {
+            "code", "state", "ciphertext", "ephemeral_pub", "nonce_b64",
+            "recipient_id", "ciphertext_hash", "request_id", "aad",
+            "key_version", "expires_at", "created_at", "delivered_at",
+        }
+        rows = await con.fetch("""
+            SELECT column_name
+            FROM information_schema.columns
+            WHERE table_name = 'onetime'
+        """)
+        for r in rows:
+            col = r["column_name"]
+            if col not in used_cols:
+                try:
+                    await con.execute(f'ALTER TABLE onetime DROP COLUMN IF EXISTS "{col}" CASCADE')
+                    print(f"[init_db] dropped obsolete column onetime.{col}")
+                except Exception as e:
+                    print(f"[init_db] failed to drop onetime.{col}: {e!r}")
 
 
 app = FastAPI(lifespan=lifespan)
