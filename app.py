@@ -237,7 +237,6 @@ async def calc_enter(request: Request, pin: str = Form(...)):
     raise HTTPException(403, "Forbidden")
 
 
-# ===== Bootstrap куратора: без блокировки, каждый раз новая запись =====
 @app.post("/api/bootstrap/curator")
 async def bootstrap_curator(pub_ed: str = Form(...), pub_x: str = Form(...), device_label: str = Form(""), x_bootstrap_secret: str = Header(None)):
     if not CURATOR_BOOTSTRAP_SECRET or x_bootstrap_secret != CURATOR_BOOTSTRAP_SECRET:
@@ -246,11 +245,9 @@ async def bootstrap_curator(pub_ed: str = Form(...), pub_x: str = Form(...), dev
         raise HTTPException(400, "Bad public key")
     curator_id = _sha256_hex(base64.b64decode(pub_ed))
     async with db_pool.acquire() as con:
-        # Всегда вставляем нового куратора (если такого id ещё нет)
         try:
             await con.execute("INSERT INTO users(id, role, pub_ed, pub_x, key_version) VALUES($1,'curator',$2,$3,1)", curator_id, pub_ed, pub_x)
         except asyncpg.UniqueViolationError:
-            # Если такой же ключ уже есть — просто возвращаем его
             pass
         await con.execute(
             "INSERT INTO user_key_history(user_id, key_version, pub_ed, pub_x) VALUES($1,1,$2,$3) ON CONFLICT DO NOTHING",
@@ -268,11 +265,17 @@ async def register_user(pub_ed: str = Form(...), pub_x: str = Form(...)):
         conflict = await con.fetchval("SELECT id FROM users WHERE pub_x=$1 AND id<>$2", pub_x, user_id)
         if conflict:
             raise HTTPException(409, "pub_x already used by another user")
-        try:
-            await con.execute("INSERT INTO users(id, role, pub_ed, pub_x, key_version) VALUES($1,'user',$2,$3,1)", user_id, pub_ed, pub_x)
-        except asyncpg.UniqueViolationError:
-            pass
-        await con.execute("INSERT INTO user_key_history(user_id, key_version, pub_ed, pub_x) VALUES($1,1,$2,$3) ON CONFLICT DO NOTHING", user_id, pub_ed, pub_x)
+        await con.execute("""
+            INSERT INTO users(id, role, pub_ed, pub_x, key_version)
+            VALUES($1,'user',$2,$3,1)
+            ON CONFLICT (id) DO UPDATE
+              SET pub_x = EXCLUDED.pub_x, pub_ed = EXCLUDED.pub_ed
+              WHERE users.role = 'user' AND users.revoked_at IS NULL
+        """, user_id, pub_ed, pub_x)
+        await con.execute(
+            "INSERT INTO user_key_history(user_id, key_version, pub_ed, pub_x) VALUES($1,1,$2,$3) ON CONFLICT DO NOTHING",
+            user_id, pub_ed, pub_x
+        )
     return {"ok": True, "user_id": user_id, "role": "user"}
 
 
@@ -446,64 +449,72 @@ async def create_onetime(
     key_version: int = Form(1),
     signature: str = Form(...),
 ):
-    s = await _active_session(request, "curator")
-    if not _RE_UUID.match(request_id) or _b64_len(nonce) != 24:
-        raise HTTPException(400, "Bad request_id/nonce")
-    if _b64_len(recipient_pub_x) != 32 or _b64_len(ephemeral_pub) != 32:
-        raise HTTPException(400, "Bad pubkey")
-    if _b64_len(signature) != 64:
-        raise HTTPException(400, "Bad signature")
-    if not _RE_HEX64.match(recipient_id):
-        raise HTTPException(400, "Bad recipient_id")
     try:
-        raw_ct = base64.b64decode(ciphertext, validate=True)
-    except Exception:
-        raise HTTPException(400, "Bad ciphertext")
-    if len(raw_ct) > MAX_CIPHERTEXT_BYTES:
-        raise HTTPException(413, "Ciphertext too large")
-    server_hash = _sha256_hex(raw_ct)
-    try:
-        exp_ts = float(expires_at)
-    except Exception:
-        raise HTTPException(400, "Bad expires_at")
-    exp_dt = datetime.fromtimestamp(exp_ts, tz=timezone.utc)
-    if exp_dt <= _now():
-        raise HTTPException(410, "Request expired")
-
-    async with db_pool.acquire() as con:
-        rec = await con.fetchrow("SELECT pub_x, key_version FROM users WHERE id=$1 AND role='user' AND revoked_at IS NULL", recipient_id)
-    if not rec or rec["pub_x"] != recipient_pub_x:
-        raise HTTPException(403, "recipient_pub_x mismatch")
-    if int(rec["key_version"]) != int(key_version):
-        raise HTTPException(409, "key_version mismatch")
-
-    payload = "|".join([recipient_id, recipient_pub_x, ephemeral_pub, request_id, expires_at, nonce, aad, server_hash])
-    async with db_pool.acquire() as con:
-        cur = await con.fetchrow("SELECT pub_ed FROM users WHERE role='curator' AND revoked_at IS NULL AND id=$1", s["user_id"])
-    if not cur:
-        raise HTTPException(401, "Curator not found")
-    if not _verify_ed25519(cur["pub_ed"], payload.encode(), signature):
-        raise HTTPException(401, "Invalid curator signature")
-
-    async with db_pool.acquire() as con:
+        s = await _active_session(request, "curator")
+        if not _RE_UUID.match(request_id):
+            raise HTTPException(400, "Bad request_id")
+        if _b64_len(nonce) != 24:
+            raise HTTPException(400, "Bad nonce length")
+        if _b64_len(recipient_pub_x) != 32 or _b64_len(ephemeral_pub) != 32:
+            raise HTTPException(400, "Bad pubkey")
+        if _b64_len(signature) != 64:
+            raise HTTPException(400, "Bad signature length")
+        if not _RE_HEX64.match(recipient_id):
+            raise HTTPException(400, "Bad recipient_id")
         try:
-            await con.execute("INSERT INTO used_nonces(nonce, expires_at) VALUES($1,$2)", nonce, exp_dt)
-            await con.execute("INSERT INTO used_request_ids(request_id, expires_at) VALUES($1,$2)", request_id, exp_dt)
-        except asyncpg.UniqueViolationError:
-            raise HTTPException(409, "Replay detected")
-        active = await con.fetchval("SELECT COUNT(*) FROM onetime WHERE expires_at > now()")
-        if active >= 1000:
-            raise HTTPException(429, "Too many active")
-        rec_cnt = await con.fetchval("SELECT COUNT(*) FROM onetime WHERE recipient_id=$1 AND expires_at > now()", recipient_id)
-        if rec_cnt >= 20:
-            raise HTTPException(429, "Too many for recipient")
-        code = secrets.token_urlsafe(9)
-        await con.execute("""
-          INSERT INTO onetime(code, state, ciphertext, ephemeral_pub, nonce_b64, recipient_id,
-            ciphertext_hash, request_id, aad, key_version, expires_at)
-          VALUES($1,'created',$2,$3,$4,$5,$6,$7,$8,$9,$10)
-        """, code, ciphertext, ephemeral_pub, nonce, recipient_id, server_hash, request_id, aad, key_version, exp_dt)
-    return {"ok": True, "code": code}
+            raw_ct = base64.b64decode(ciphertext, validate=True)
+        except Exception:
+            raise HTTPException(400, "Bad ciphertext base64")
+        if len(raw_ct) > MAX_CIPHERTEXT_BYTES:
+            raise HTTPException(413, "Ciphertext too large")
+        server_hash = _sha256_hex(raw_ct)
+        try:
+            exp_ts = float(expires_at)
+        except Exception:
+            raise HTTPException(400, "Bad expires_at")
+        exp_dt = datetime.fromtimestamp(exp_ts, tz=timezone.utc)
+        if exp_dt <= _now():
+            raise HTTPException(410, "Request expired")
+
+        async with db_pool.acquire() as con:
+            rec = await con.fetchrow("SELECT pub_x, key_version FROM users WHERE id=$1 AND role='user' AND revoked_at IS NULL", recipient_id)
+        if not rec or rec["pub_x"] != recipient_pub_x:
+            raise HTTPException(403, "recipient_pub_x mismatch")
+        if int(rec["key_version"]) != int(key_version):
+            raise HTTPException(409, "key_version mismatch")
+
+        payload = "|".join([recipient_id, recipient_pub_x, ephemeral_pub, request_id, expires_at, nonce, aad, server_hash])
+        async with db_pool.acquire() as con:
+            cur = await con.fetchrow("SELECT pub_ed FROM users WHERE id=$1 AND role='curator' AND revoked_at IS NULL", s["user_id"])
+        if not cur:
+            raise HTTPException(401, "Curator not found")
+        if not _verify_ed25519(cur["pub_ed"], payload.encode(), signature):
+            raise HTTPException(401, "Invalid curator signature")
+
+        async with db_pool.acquire() as con:
+            try:
+                await con.execute("INSERT INTO used_nonces(nonce, expires_at) VALUES($1,$2)", nonce, exp_dt)
+                await con.execute("INSERT INTO used_request_ids(request_id, expires_at) VALUES($1,$2)", request_id, exp_dt)
+            except asyncpg.UniqueViolationError:
+                raise HTTPException(409, "Replay detected")
+            active = await con.fetchval("SELECT COUNT(*) FROM onetime WHERE expires_at > now()")
+            if active >= 1000:
+                raise HTTPException(429, "Too many active")
+            rec_cnt = await con.fetchval("SELECT COUNT(*) FROM onetime WHERE recipient_id=$1 AND expires_at > now()", recipient_id)
+            if rec_cnt >= 20:
+                raise HTTPException(429, "Too many for recipient")
+            code = secrets.token_urlsafe(9)
+            await con.execute("""
+              INSERT INTO onetime(code, state, ciphertext, ephemeral_pub, nonce_b64, recipient_id,
+                ciphertext_hash, request_id, aad, key_version, expires_at)
+              VALUES($1,'created',$2,$3,$4,$5,$6,$7,$8,$9,$10)
+            """, code, ciphertext, ephemeral_pub, nonce, recipient_id, server_hash, request_id, aad, key_version, exp_dt)
+        return {"ok": True, "code": code}
+    except HTTPException:
+        raise
+    except Exception as e:
+        print("create_onetime error:", repr(e))
+        raise HTTPException(400, f"Bad request: {type(e).__name__}")
 
 
 @app.post("/api/onetime/{code}/fetch")
